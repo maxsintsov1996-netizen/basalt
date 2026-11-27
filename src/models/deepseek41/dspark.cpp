@@ -5,6 +5,7 @@
 // The stage structure follows llama.cpp's DeepSeek-V4.1 DSpark graph (MIT, Copyright (c) 2023-2026 The ggml authors).
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "models/deepseek41/dspark.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
@@ -24,6 +25,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -117,6 +119,8 @@ struct DsparkDrafter::Impl {
     void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *am_ws = nullptr;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr;
+    int32_t* trace_ids = nullptr;
+    int64_t trace_pos = -1;
     float* x_mask = nullptr;   // the mask rows of the block's input, four streams each
 
     // the block as two graphs: the stages, then the head for the rows a window can use
@@ -400,6 +404,7 @@ struct DsparkDrafter::Impl {
              alloc(&am_ws, argmax_workspace_bytes()) && buf(ids, kT * kUsed) && buf(dmeta, kMetaInts) &&
              buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
              buf(staged, (size_t) kStages * kInjectRows * kLatent) && buf(s_pos, kInjectRows);
+        if (core::exp_flag("dspark_trace")) ok = ok && buf(trace_ids, kStages * kT * kUsed);
         if (!ok) {
             err = "dspark: out of device memory (scratch)";
             return false;
@@ -530,6 +535,8 @@ struct DsparkDrafter::Impl {
             hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, cur, normed, st);
             ra.n_expert = s.n_exp;
             router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
+            if (trace_ids) cudaMemcpyAsync(trace_ids + l * kT * kUsed, ids, kT * kUsed * sizeof(int32_t),
+                                           cudaMemcpyDeviceToDevice, st);
             kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
             // the last stage's routed experts run for the rows the head reads only: its other rows feed nothing
             const int32_t* live = l == kStages - 1 ? dlive : nullptr;
@@ -761,6 +768,7 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         cudaEventRecord(d.ev1, d.st);
         d.block_live = true;
         d.n_out = n_out;
+        d.trace_pos = pos;
     } catch (const std::exception& e) {
         err = std::string("dspark draft: ") + e.what();
         return false;
@@ -791,6 +799,26 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
     for (int i = 0; i < d.n_out; ++i) {
         out.token[i] = d.h_out[i];
         out.conf[i] = d.h_conf[i];
+    }
+    if (d.trace_ids && !core::diagnostics().draft_log.empty()) {
+        std::vector<float> hidden((size_t) d.n_out * kN);
+        std::vector<int32_t> routes((size_t) kStages * d.n_out * kUsed);
+        cudaMemcpy(hidden.data(), d.normed, hidden.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (int l = 0; l < kStages; ++l)
+            cudaMemcpy(routes.data() + (size_t) l * d.n_out * kUsed, d.trace_ids + l * kT * kUsed,
+                       (size_t) d.n_out * kUsed * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        if (std::FILE* f = std::fopen((core::diagnostics().draft_log + ".states").c_str(), "ab")) {
+            std::fwrite(&d.trace_pos, sizeof d.trace_pos, 1, f);
+            std::fwrite(&d.n_out, sizeof d.n_out, 1, f);
+            constexpr int32_t dim = kN, used = kUsed;
+            std::fwrite(&dim, sizeof dim, 1, f);
+            std::fwrite(&used, sizeof used, 1, f);
+            std::fwrite(d.h_out, sizeof(int32_t), d.n_out, f);
+            std::fwrite(d.h_conf, sizeof(float), d.n_out, f);
+            std::fwrite(hidden.data(), sizeof(float), hidden.size(), f);
+            std::fwrite(routes.data(), sizeof(int32_t), routes.size(), f);
+            std::fclose(f);
+        }
     }
     return true;
 }
