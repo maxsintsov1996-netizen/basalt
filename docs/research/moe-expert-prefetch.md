@@ -60,10 +60,15 @@ total I/O = demand + speculative loads):
 | prefetch ridge-on-DSpark top-6/12/24/48    | −0.2% … −0.8%       | 1.4–15×   |
 | eviction by instantaneous ridge score      | **+107% (thrash)**  | = demand  |
 | eviction: LRU among bottom-25% by score    | −4.7% … +2.5% (with 4-token lookahead aggregation) | = demand |
+| eviction by predicted next-use distance (ridge on DSpark hidden, train B → test C) | +41% (thrash); LRU-among-bottom-quartile: +8.5% | = demand |
+| eviction by static profile rank            | +129% (catastrophic) | = demand |
+| protect profile top-16/32/64 from eviction | +5.4% … +31% (worse) | = demand |
 | LFU victim (hl=32–64), trace A             | −1.7–1.8%           | = demand  |
+| LFU victim hl=32 (A/B/C)                   | −1.7% / −2.0% / −2.2% | = demand |
 | Markov victim (hl=32, α=0.01–0.1), trace A | −2.0–2.2%           | = demand  |
-| per-layer capacity water-filling (fit on one trace, test on another) | −3.2% … −5.6% | = demand |
-| per-layer capacity water-filling (fit on all three) | −5.3% … −8.0% (in-sample) | = demand |
+| Markov victim hl=32 α=0.1 (A/B/C)          | −2.2% / −1.6% / −2.6% | = demand |
+| per-layer capacity water-filling (fit on one trace, test on another) | −3.3% … −6.0% | = demand |
+| water-filling + LFU32 victim (cross-validated) | **−3.9% … −7.4%** | = demand |
 | **Belady oracle (upper bound)**            | **−36.6% (A), −54.7% (B)** | = demand |
 
 ## Conclusions so far
@@ -76,13 +81,22 @@ total I/O = demand + speculative loads):
    and I/O amplification are.
 2. The usable headroom is in **eviction**, not prefetch (Belady: −37…−55%), but
    per-token routing-probability scores are a poor eviction signal: pure score
-   eviction thrashes (−107%), and even draft-block lookahead aggregation
-   (max over the block's 5 future-position predictions) gives only +2.5%.
-   The signal Belady exploits is long-horizon ("this burst has ended"), which
-   per-token predictors don't carry.
-3. Best cheap directions so far: per-layer capacity rebalancing (+3.2–5.6%
-   cross-validated on complete traces; per-layer miss rates range 5.8–26.9%
-   under uniform 118 slots/layer), LFU/Markov victim tie-breaks (~+2%).
+   eviction thrashes (+107% demand), predicted next-use-distance eviction also
+   loses cross-workload (+8.5…41%), and protecting the static profile's top
+   ranks is worse still (+5…31%). Recency (LRU) is a strong signal in these
+   streams; the signal Belady exploits beyond recency is long-horizon
+   ("this burst has ended"), which per-token predictors don't carry.
+3. Best directions (both additive, cross-validated on all three traces):
+   per-layer capacity rebalancing (+3.3–6.0%; per-layer miss rates range
+   5.8–26.9% under uniform 118 slots/layer) and LFU/Markov victim tie-breaks
+   (+1.4–2.6%); combined **+3.9–7.4% fewer demand reads**. Estimated at
+   ~1–2% t/s on the stand (demand reads ≈ 29/position × 3.1 MB on a saturated
+   ~2.8 GB/s link, partially overlapped).
+4. Code check: the shipped RAM-tier victim selection **is** plain LRU
+   (`policy::pick_victim`, `ExpertTier::read_misses`), so the simulations above
+   compare against the real policy. Per-layer weights exist only for **VRAM**
+   copies (`ExpertTierSpec::layer_weights`, shipped for hy4flash); the RAM tier
+   is sized uniformly (`cap_per_layer_`).
 
 Trace notes: uniform-118 LRU misses per trace (complete data): A 7120/256 pos,
 B 9477/322 pos, C 7098/320 pos. An earlier C collection without the T=1 hook
@@ -91,14 +105,11 @@ rate low; discarded.
 
 ## Next steps
 
-- Recollect trace C with the fixed T=1 hook; redo cross-validation on complete
-  traces (done: off-diagonal +3.2–5.6%); add 1–2 more workloads.
-- Simulate the **shipped** policy (LRU + use-count promotion,
-  `include/basalt/core/tier_policy.hpp`) as the true baseline — all numbers
-  above are vs plain LRU.
-- Try next-use-distance regression (Belady-aligned target) for eviction.
-- If a policy beats the shipped one robustly: implement behind default,
-  A/B on hardware per CONTRIBUTING.md (one fast path, benchmark evidence).
+- Decide on the engine A/B: per-layer RAM-tier weights (offline-derived,
+  shipped as data) + LFU(hl≈32) victim tie-break behind an `--exp` gate,
+  benchmark against the shipped policy per CONTRIBUTING.md.
+- Add 1–2 more workloads (longer generations, a second domain) to harden the
+  cross-validation before touching the engine.
 
 ## Working notes / gotchas
 
