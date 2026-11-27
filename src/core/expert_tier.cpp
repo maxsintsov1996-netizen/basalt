@@ -4,9 +4,9 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/exact_slots.hpp"
 
-#include "basalt/core/load_progress.hpp"
 #include "basalt/core/route_report.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
@@ -232,6 +232,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (core::exp_flag("ram_lfu")) {   // --exp ram_lfu=1: the RAM victim by halved lookup counts (the experiment's gate)
+        vlooks_.assign((size_t) n_layers_ * n_expert_, 0);
+        basalt::log::info(s_.area.c_str(), "RAM tier victim by halved lookup counts (--exp ram_lfu)");
+    }
     // what the start picked by itself, on the server's auto line; the RAM floor the tier left free
     std::printf("auto flags: resident %.1f GB, pool-workers %d\n",
                 (double) one_each_ram * cover_ / 1e9, pool_->workers());   // the server keeps the words after the name
@@ -435,6 +439,16 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     uint64_t max_blob = 0;
     for (const ExpertTierSpec::Layer& e : s_.layers) max_blob = std::max<uint64_t>(max_blob, e.blob_bytes);
     cover_ = homes_.ram;
+    if (cover_ > 0 && (int) s_.ram_layer_weights.size() == n_layers_) {
+        // the same total, spread by the weights (the per-layer miss curves' water-filled fit)
+        const int64_t lo = std::min<int64_t>(cover_, 64);
+        const int64_t hi = std::max<int64_t>(lo, n_expert_ - homes_.main - homes_.peer);
+        ram_n_ = core::policy::layer_slots(cover_, s_.ram_layer_weights, lo, hi);
+        int64_t mn = ram_n_[0], mx = ram_n_[0];
+        for (int64_t v : ram_n_) { mn = std::min(mn, v); mx = std::max(mx, v); }
+        basalt::log::info(s_.area.c_str(), "RAM tier spread by ram_layer_weights: %lld..%lld of %d experts per layer",
+                          (long long) mn, (long long) mx, n_expert_);
+    }
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
     spare_.assign((size_t) n_layers_, -1);
@@ -461,10 +475,21 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
+        const int copies = homes_.main > 0 ? 0 : (int) base_n(l);
+        const int ram_l = (int) ram_cover(l);
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
+            core::policy::Place place = core::policy::place_of_rank(homes_, copies, r);
+            if (!ram_n_.empty()) {   // the per-layer spread: the layer's RAM places are ram_l, the rest unchanged
+                const int lead = homes_.main > 0 ? 0 : std::min(copies, ram_l);
+                place = r < homes_.main                        ? core::policy::Place::Main
+                        : r - homes_.main < lead               ? core::policy::Place::Ram
+                        : r - homes_.main - lead < homes_.peer ? core::policy::Place::Peer
+                        : r < homes_.main + homes_.peer + ram_l ? core::policy::Place::Ram
+                                                               : core::policy::Place::File;
+            }
+            switch (place) {
                 case core::policy::Place::Main: {
                     const int32_t slot = (int32_t) (base_lo_[(size_t) l] + n_main++);
                     res_[idx] = slot;
@@ -489,7 +514,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     if (cover_ <= 0 && device_home.empty()) return true;
     if (cover_ > 0)                                     // one more RAM place per layer takes the experts on the move
-        for (int l = 0; l < n_layers_; ++l) spare_[(size_t) l] = cover_;
+        for (int l = 0; l < n_layers_; ++l) spare_[(size_t) l] = (int32_t) ram_cover(l);
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
     // the layout: one span per layer, each with its swap spare
@@ -497,7 +522,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = el.blob_bytes * (uint64_t) (cover_ + 1);
+        const uint64_t span = el.blob_bytes * (uint64_t) (ram_cover(l) + 1);
         if (!ram_allocations_[(size_t) l].allocate(span)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -800,6 +825,8 @@ void ExpertTier::settle() {
 void ExpertTier::begin_token(int n_tokens) {
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
+    if (!vlooks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, 32))   // the validated half-life
+        for (uint16_t& u : vlooks_) u >>= 1;
     if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) s_.victim_half_life))
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
@@ -832,6 +859,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         stamp_[idx] = now;
         map_.note(layer, e);
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
+        if (!vlooks_.empty()) core::policy::count_look(vlooks_[idx]);
         const int32_t s = res_[idx];
         lk.peer[i] = nullptr;
         if (s >= 0) {
@@ -867,7 +895,7 @@ std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
 uint64_t ExpertTier::ram_bytes() const {
     if (ram_.empty()) return 0;
     uint64_t n = 0;
-    for (const ExpertTierSpec::Layer& l : s_.layers) n += (uint64_t) (cover_ + 1) * l.blob_bytes;
+    for (int64_t l = 0; l < (int64_t) s_.layers.size(); ++l) n += (uint64_t) (ram_cover(l) + 1) * s_.layers[(size_t) l].blob_bytes;
     return n;
 }
 
@@ -1617,7 +1645,9 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+        const int v = vlooks_.empty() ? core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k)
+                                      : core::policy::pick_victim_by_use(&ram_idx_[base], &stamp_[base], &vlooks_[base],
+                                                                         n_expert_, ids, k);
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
