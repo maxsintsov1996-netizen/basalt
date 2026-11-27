@@ -62,7 +62,8 @@ total I/O = demand + speculative loads):
 | eviction: LRU among bottom-25% by score    | −4.7% … +2.5% (with 4-token lookahead aggregation) | = demand |
 | LFU victim (hl=32–64), trace A             | −1.7–1.8%           | = demand  |
 | Markov victim (hl=32, α=0.01–0.1), trace A | −2.0–2.2%           | = demand  |
-| per-layer capacity water-filling (cross-workload) | −2.4% … −4.8% | = demand |
+| per-layer capacity water-filling (fit on one trace, test on another) | −3.2% … −5.6% | = demand |
+| per-layer capacity water-filling (fit on all three) | −5.3% … −8.0% (in-sample) | = demand |
 | **Belady oracle (upper bound)**            | **−36.6% (A), −54.7% (B)** | = demand |
 
 ## Conclusions so far
@@ -79,14 +80,19 @@ total I/O = demand + speculative loads):
    (max over the block's 5 future-position predictions) gives only +2.5%.
    The signal Belady exploits is long-horizon ("this burst has ended"), which
    per-token predictors don't carry.
-3. Best cheap directions so far: per-layer capacity rebalancing (+2.4–4.8%
-   cross-validated; per-layer miss rates range 5.8–26.9% under uniform 118
-   slots/layer), LFU/Markov victim tie-breaks (~+2%).
+3. Best cheap directions so far: per-layer capacity rebalancing (+3.2–5.6%
+   cross-validated on complete traces; per-layer miss rates range 5.8–26.9%
+   under uniform 118 slots/layer), LFU/Markov victim tie-breaks (~+2%).
+
+Trace notes: uniform-118 LRU misses per trace (complete data): A 7120/256 pos,
+B 9477/322 pos, C 7098/320 pos. An earlier C collection without the T=1 hook
+was missing 99/318 scattered positions (rejection windows) and biased C's miss
+rate low; discarded.
 
 ## Next steps
 
 - Recollect trace C with the fixed T=1 hook; redo cross-validation on complete
-  traces; add 1–2 more workloads.
+  traces (done: off-diagonal +3.2–5.6%); add 1–2 more workloads.
 - Simulate the **shipped** policy (LRU + use-count promotion,
   `include/basalt/core/tier_policy.hpp`) as the true baseline — all numbers
   above are vs plain LRU.
