@@ -284,4 +284,19 @@ inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, 
     return best;
 }
 
+/// pick_victim by halved lookup counts instead of recency alone: the fewest lookups gives way, the least recently used
+/// among equals. Same shape as pick_victim.
+inline int pick_victim_by_use(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert, const int* busy,
+                              int n_busy) {
+    int best = -1;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0) continue;
+        bool skip = false;
+        for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
+        if (skip) continue;
+        if (best < 0 || yields_before(looks[e], stamp[e], looks[best], stamp[best])) best = e;
+    }
+    return best;
+}
+
 }  // namespace basalt::core::policy

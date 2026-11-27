@@ -103,13 +103,48 @@ B 9477/322 pos, C 7098/320 pos. An earlier C collection without the T=1 hook
 was missing 99/318 scattered positions (rejection windows) and biased C's miss
 rate low; discarded.
 
+## Engine A/B (hardware, 2025-11-27)
+
+The two offline wins are implemented behind experiment gates (off by default,
+no fast-path impact; `--exp` is now parsed by the deepseek41 adapter):
+
+- `--exp ram_weights=1`: the RAM tier's slots per layer are spread by a shipped
+  weight table (`kRamLayerWeights` in model.cpp, the water-filled fit above,
+  same total) instead of uniformly. `ExpertTierSpec::ram_layer_weights` +
+  per-layer spans in `load_ram`; startup logs the spread ("64..208 of 384").
+- `--exp ram_lfu=1`: the file→RAM victim is picked by halved lookup counts
+  (`policy::pick_victim_by_use`, counts halved every 32 tokens, ties by LRU)
+  instead of pure LRU.
+
+Verified in the engine log that both gates engage. Correctness note: greedy
+outputs are NOT bit-identical across runs even at fixed flags (an expert's
+compute device — CPU vs GPU — depends on cache state, and the numeric
+difference occasionally flips an argmax), so the A/B compares distributions,
+not texts.
+
+**Warm sessions** (3 prompts × 2 reps back-to-back per server, unseen prompts):
+no effect — ssd 11.57% vs 11.55%, t/s 14.08 vs 14.20 (inside run-to-run
+spread). The first prompt of each server (cold cache) improved −6.4% ssd,
+the later ones did not.
+
+**Cold starts** (fresh server per run, 3 more unseen prompts, 1 rep each):
+all three improved — ssd 11.3→10.8, 12.1→11.7, 7.2→6.2 (−3…−14% relative),
+t/s 14.03→14.53 (+3.6%). Single reps: direction consistent, magnitude noisy.
+
+**Discrepancy to resolve**: the warm-start *simulation* (chain trace A→B in one
+cache) still predicts +5–8% fewer misses warm, but the live warm A/B is flat.
+The sim lacks the VRAM promotion path (a repeat-misser within 64 tokens leaves
+the RAM stream for a VRAM home) — the prime suspect for the gap. Live text
+divergence between runs (see above) also makes the live demand stream differ
+per run, inflating measurement noise (±1.5 ssd-points vs a ~0.8-point expected
+effect warm).
+
 ## Next steps
 
-- Decide on the engine A/B: per-layer RAM-tier weights (offline-derived,
-  shipped as data) + LFU(hl≈32) victim tie-break behind an `--exp` gate,
-  benchmark against the shipped policy per CONTRIBUTING.md.
-- Add 1–2 more workloads (longer generations, a second domain) to harden the
-  cross-validation before touching the engine.
+- Model the VRAM promotion path in the sim and re-check the warm prediction.
+- If pursued further: an overpowered cold-start A/B (5+ reps/cell) for a solid
+  t/s number, then per CONTRIBUTING.md either default-on (with the weights
+  derived from a broader trace set) or remove the gates.
 
 ## Working notes / gotchas
 

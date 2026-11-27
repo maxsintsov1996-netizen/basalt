@@ -1,5 +1,6 @@
 // src/models/deepseek41/model.cpp - loads a DeepSeek-V4.1 pack onto the GPU.
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
@@ -153,6 +154,15 @@ core::ExpertTierSpec DsModel::tier_spec() const {
     s.pool_affinity = tiers_.pool_affinity;
     s.pool_affinity_given = tiers_.pool_affinity_given;
     s.expert_profile = tiers_.expert_profile;
+    if (core::exp_flag("ram_weights") && g.n_layers == 40 && g.n_expert == 384) {
+        // --exp ram_weights=1: the RAM tier's slots per layer in these proportions (the mean is the uniform cover).
+        // The water-filled fit of the per-layer miss curves of the routing traces (docs/research/moe-expert-prefetch.md).
+        static const float kRamLayerWeights[40] = {192, 184, 152, 128, 136, 120, 96, 96, 96, 112,
+                                                   88, 120, 136, 144, 112, 144, 104, 96, 112, 208,
+                                                   120, 104, 112, 152, 80, 64, 96, 112, 72, 96,
+                                                   104, 112, 104, 96, 112, 104, 128, 120, 104, 152};
+        s.ram_layer_weights.assign(std::begin(kRamLayerWeights), std::end(kRamLayerWeights));
+    }
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free

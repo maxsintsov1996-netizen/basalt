@@ -89,6 +89,10 @@ struct ExpertTierSpec {
     /// same total), for a model whose layers miss at different rates. Empty: every layer the same, the way the first model
     /// ran them. Main card homes are always the same in every layer.
     std::vector<float> layer_weights;
+    /// The RAM tier's slots per layer in these proportions (one weight per layer; core::policy::layer_slots spreads the
+    /// same total), for a model whose layers miss at different rates. Empty: every layer the same. Experiment gate
+    /// (--exp ram_weights=1), resolved with its A/B.
+    std::vector<float> ram_layer_weights;
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
@@ -442,10 +446,14 @@ private:
 
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
-    std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (the last starts as the spare)
+    std::vector<uint8_t*> ram_;             ///< [layer] ram cover + 1 pinned expert slots (the last starts as the spare)
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
+    /// The layer's RAM cover: cover_, or its share when ram_layer_weights spread the tier (ExpertTierSpec).
+    int64_t ram_cover(int layer) const { return ram_n_.empty() ? cover_ : ram_n_[(size_t) layer]; }
+    std::vector<int64_t> ram_n_;            ///< [layer] the RAM cover per layer when ram_layer_weights spread it (empty: cover_)
+    std::vector<uint16_t> vlooks_;          ///< [layer * n_expert + e] lookups, halved every 32 tokens (--exp ram_lfu=1: the RAM victim's counts)
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
