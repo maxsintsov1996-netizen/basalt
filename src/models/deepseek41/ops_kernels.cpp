@@ -1,6 +1,7 @@
 // src/models/deepseek41/ops_kernels.cpp - the layer ops built from the kernel groups' entry points: attention
 // (window ring, compressor, indexer, query path, sparse MQA, grouped output) with per-layer state owned here.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
@@ -21,6 +22,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -301,7 +303,8 @@ public:
         cudaMemset(ids_, 0xff, (size_t) kMaxT * kTopK * 4);
     }
 
-    void begin_token(int64_t, int n_tokens) override {
+    void begin_token(int64_t pos, int n_tokens) override {
+        trace_pos_ = pos;
         if (tier_) tier_->begin_token(n_tokens);
     }
     void end_window() override {
@@ -728,6 +731,16 @@ public:
         }
         tier_->pump(il, 2 + T);   // what this layer's head leaves the bus of the promotions queued before it
         await_ids(st, T * K);
+        if (core::exp_flag("route_trace") && !core::diagnostics().draft_log.empty()) {
+            if (std::FILE* f = std::fopen((core::diagnostics().draft_log + ".routes").c_str(), "ab")) {
+                std::fwrite(&trace_pos_, sizeof trace_pos_, 1, f);
+                std::fwrite(&il, sizeof il, 1, f);
+                std::fwrite(&T, sizeof T, 1, f);
+                std::fwrite(&K, sizeof K, 1, f);
+                std::fwrite(h_ids_, sizeof(int32_t), (size_t) T * K, f);
+                std::fclose(f);
+            }
+        }
         int32_t uniq[kLookupK];
         int nu = 0;
         int uidx[kLookupK];   // [t * K + k] -> index in uniq
@@ -884,6 +897,17 @@ public:
         tier_->pump(il, 3);
         if (shared_out) await_ids(st, K);
         else cudaStreamSynchronize(st);
+        if (core::exp_flag("route_trace") && !core::diagnostics().draft_log.empty()) {
+            if (std::FILE* f = std::fopen((core::diagnostics().draft_log + ".routes").c_str(), "ab")) {
+                int one = 1;
+                std::fwrite(&trace_pos_, sizeof trace_pos_, 1, f);
+                std::fwrite(&il, sizeof il, 1, f);
+                std::fwrite(&one, sizeof one, 1, f);
+                std::fwrite(&K, sizeof K, 1, f);
+                std::fwrite(h_ids_, sizeof(int32_t), (size_t) K, f);
+                std::fclose(f);
+            }
+        }
         core::ExpertTier::Lookup lk;
         if (!tier_->lookup(il, h_ids_, K, lk, err)) return false;
         const int n_fetched = tier_->fetch(il, lk);
@@ -1063,6 +1087,7 @@ private:
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t join_seq_ = 0;                             // the value it was last armed with
     int64_t staged_pos_ = -1;
+    int64_t trace_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
     std::vector<cudaGraphExec_t> share_g_;          // [layer * (kMaxK + 1) + experts on the card]: their launch and the shared expert's
