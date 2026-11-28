@@ -8,6 +8,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "basalt/program/probe_rates.hpp"
@@ -392,7 +393,7 @@ public:
     std::optional<basalt::spec::SuffixDrafter> sfx;
     /// --draft-log FILE, opened once.
     FILE* draft_log() {
-        static FILE* const f = std::fopen(basalt::core::diagnostics().draft_log.c_str(), "a");
+        static FILE* const f = platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
         return f;
     }
 
@@ -673,6 +674,12 @@ private:
         return Flow::proceed;
     }
     bool turn_checkpoint_at_last_token() const override { return true; }
+    Flow complete_begin() override {
+        // The benchmark reads the window records as soon as the request completes.
+        if (draft_log_ && std::fflush(draft_log_) != 0)
+            basalt::log::warn("basalt serve", "could not flush the draft log");
+        return Flow::proceed;
+    }
     DoneCounts done_counts() override {
         const basalt::model::ModelSession::ExpertCounts c = rt_.session().expert_counts();
         DoneCounts dc;
