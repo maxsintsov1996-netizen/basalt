@@ -10,6 +10,10 @@ identified 3.7–5.0% of decode file reads. Warming those ranges in the Windows
 file cache produced no repeatable decode speedup. The policy is an opt-in
 experiment on the research branch.
 
+The [follow-up experiments](ds41-ssd-overlap.md) test stronger predictors,
+RAM eviction, known future reads and computing the first expert while the
+remaining reads are in flight.
+
 ## Pack and placement
 
 `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt` is 285,468,901,981 bytes.
