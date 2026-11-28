@@ -116,7 +116,7 @@ no fast-path impact; `--exp` is now parsed by the deepseek41 adapter):
   same total) instead of uniformly. `ExpertTierSpec::ram_layer_weights` +
   per-layer spans in `load_ram`; startup logs the spread ("64..208 of 384").
 - `--exp ram_lfu=1`: the file→RAM victim is picked by halved lookup counts
-  (`policy::pick_victim_by_use`, counts halved every 32 tokens, ties by LRU)
+  (`policy::pick_victim`, counts halved every 32 tokens, ties by LRU)
   instead of pure LRU.
 
 Verified in the engine log that both gates engage. Correctness note: greedy

@@ -170,6 +170,15 @@ int main() {
     CHECK(pick_victim(idx, st, 6, busy, 1) == 3);
     int32_t none[3] = {-1, -1, -1};
     CHECK(pick_victim(none, st, 3, nullptr, 0) == -1);
+    // RAM duplicates with a published main slot yield first, except when this lookup needs them.
+    int32_t main_slot[6] = {1, 3, -1, -1, -1, 0};
+    uint16_t counts[6] = {5, 0, 3, 2, 0, 1};
+    int active[2] = {0, 5};
+    CHECK(pick_victim(idx, st, 6, nullptr, 0, nullptr, main_slot) == 0);
+    CHECK(pick_victim(idx, st, 6, active, 1, nullptr, main_slot) == 5);
+    CHECK(pick_victim(idx, st, 6, active, 2, nullptr, main_slot) == 2);
+    CHECK(pick_victim(idx, st, 6, nullptr, 0, counts, main_slot) == 5);
+    CHECK(pick_victim(idx, st, 6, active, 2, counts, main_slot) == 3);
 
     // swap-slot accounting on a model of one layer: a spare slot, a victim and a candidate per swap; the slot set
     // stays a permutation and exactly one expert changes sides each time

@@ -227,6 +227,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (reads_.is_open() && s_.evict_main_copies)
+        basalt::log::info(s_.area.c_str(), "RAM tier evicts main card duplicates first (--exp ram_covered)");
     if (core::exp_flag("ram_lfu")) {   // --exp ram_lfu=1: the RAM victim by halved lookup counts (the experiment's gate)
         vlooks_.assign((size_t) n_layers_ * n_expert_, 0);
         basalt::log::info(s_.area.c_str(), "RAM tier victim by halved lookup counts (--exp ram_lfu)");
@@ -1627,9 +1629,9 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        const int v = vlooks_.empty() ? core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k)
-                                      : core::policy::pick_victim_by_use(&ram_idx_[base], &stamp_[base], &vlooks_[base],
-                                                                         n_expert_, ids, k);
+        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k,
+                                                 vlooks_.empty() ? nullptr : &vlooks_[base],
+                                                 s_.evict_main_copies ? &res_[base] : nullptr);
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;

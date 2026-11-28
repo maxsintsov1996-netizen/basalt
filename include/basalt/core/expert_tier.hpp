@@ -104,6 +104,7 @@ struct ExpertTierSpec {
         std::function<void()> ram_only;                         ///< no expert is left in the file
     } host;
     int ring_pieces = 0;
+    bool evict_main_copies = false;   ///< prefer RAM victims that also have a published main card slot
     uint64_t share_stride = 0;   ///< bytes between experts in a second card's prompt staging (the largest layer's)
     int share_max_tokens = 0;    ///< most tokens of a prompt chunk
     /// --route-tail-skip R and --route-prior LAMBDA (basalt/model/route_flags.hpp; 0 = off): the tier keeps the device

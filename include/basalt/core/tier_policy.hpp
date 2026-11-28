@@ -270,31 +270,24 @@ inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor,
     return whole == lent ? lent : slots_beside(free_bytes, room + floor, one_each, lent);
 }
 
-/// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
-/// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies.
-inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy) {
+/// Evict an idle pinned expert, ties to the lowest id. With main slots, prefer a RAM duplicate already on the card.
+/// Within that class use the fewest lookups when counts are supplied, then the oldest stamp.
+inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy,
+                       const uint16_t* looks = nullptr, const int32_t* main_slot = nullptr) {
     int best = -1;
     for (int e = 0; e < n_expert; ++e) {
         if (idx[e] < 0) continue;
         bool skip = false;
         for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
         if (skip) continue;
-        if (best < 0 || stamp[e] < stamp[best]) best = e;
-    }
-    return best;
-}
-
-/// pick_victim by halved lookup counts instead of recency alone: the fewest lookups gives way, the least recently used
-/// among equals. Same shape as pick_victim.
-inline int pick_victim_by_use(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert, const int* busy,
-                              int n_busy) {
-    int best = -1;
-    for (int e = 0; e < n_expert; ++e) {
-        if (idx[e] < 0) continue;
-        bool skip = false;
-        for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
-        if (skip) continue;
-        if (best < 0 || yields_before(looks[e], stamp[e], looks[best], stamp[best])) best = e;
+        if (best >= 0) {
+            if (main_slot && (main_slot[e] >= 0) != (main_slot[best] >= 0)) {
+                if (main_slot[e] >= 0) best = e;
+                continue;
+            }
+            if (!yields_before(looks ? looks[e] : 0, stamp[e], looks ? looks[best] : 0, stamp[best])) continue;
+        }
+        best = e;
     }
     return best;
 }

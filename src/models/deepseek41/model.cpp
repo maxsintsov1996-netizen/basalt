@@ -154,6 +154,7 @@ core::ExpertTierSpec DsModel::tier_spec() const {
     s.pool_affinity = tiers_.pool_affinity;
     s.pool_affinity_given = tiers_.pool_affinity_given;
     s.expert_profile = tiers_.expert_profile;
+    s.evict_main_copies = core::exp_flag("ram_covered");
     if (core::exp_flag("ram_weights") && g.n_layers == 40 && g.n_expert == 384) {
         // --exp ram_weights=1: the RAM tier's slots per layer in these proportions (the mean is the uniform cover).
         // The water-filled fit of the per-layer miss curves of the routing traces (docs/research/moe-expert-prefetch.md).
