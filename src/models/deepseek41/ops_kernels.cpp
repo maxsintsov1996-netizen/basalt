@@ -17,6 +17,7 @@
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/ssd_trace.hpp"
+#include "models/deepseek41/ssd_prefetch.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include <cuda_runtime.h>
@@ -125,6 +126,10 @@ public:
 
     bool init(std::string& err) {
         const int nl = g_.n_layers;
+        if (core::exp_flag("ssd_prefetch") && m_.sessions() != 1) {
+            err = "deepseek41: --exp ssd_prefetch=1 needs one session";
+            return false;
+        }
         const std::string& log = core::diagnostics().draft_log;
         if (core::exp_flag("ssd_trace")) {
             if (log.empty() || m_.sessions() != 1) {
@@ -304,6 +309,7 @@ public:
     void turn_restored() override { win_n_ = 0; }
 
     void reset() override {
+        if (ssd_prefetch_) ssd_prefetch_->reset();
         for (size_t il = 0; il < st_kv_.size(); ++il) {
             if (!st_kv_[il]) continue;
             const size_t n = (size_t) g_.compress_ratio[il] * kLatent * 4;
@@ -370,6 +376,7 @@ public:
         }
         if (!ensure_tier(err)) return false;
         if (ssd_trace_) ssd_trace_->window(pos, tokens, T, *tier_);
+        if (ssd_prefetch_) ssd_prefetch_->window(tokens, T);
         commit_window(pos, stream);
         if (T > 1) {
             win_pos0_ = pos;
@@ -684,6 +691,18 @@ public:
             return false;
         }
         if (!t->open(r, h_rows_, *reads, err)) return false;
+        if (core::exp_flag("ssd_prefetch")) {
+            if (!t->reads_via_file_cache())
+                basalt::log::info("basalt deepseek41", "SSD expert prefetch inactive: no cached file-to-RAM reader");
+            else {
+                try {
+                    ssd_prefetch_ = std::make_unique<SsdPrefetch>(m_.pack(), *t);
+                } catch (const std::exception& e) {
+                    err = std::string("deepseek41: cannot start expert prefetch: ") + e.what();
+                    return false;
+                }
+            }
+        }
         tier_ = t;
         shared = {std::move(t), h_x_, h_rows_};
         return true;
@@ -848,6 +867,7 @@ public:
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
         tier_->mark_gap(st);   // the promotions' copies start behind the sum
+        if (ssd_prefetch_) ssd_prefetch_->observe(il, h_ids_, lk);
         if (routes_.is_open() && !trace_routes(il, T, K, err)) return false;
         for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
         ids_read_ = false;
@@ -1007,6 +1027,7 @@ public:
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
         tier_->mark_gap(st);
+        if (ssd_prefetch_) ssd_prefetch_->observe(il, h_ids_, lk);
         if (routes_.is_open() && !trace_routes(il, 1, K, err)) return false;
         for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
         ids_read_ = false;
@@ -1044,6 +1065,7 @@ private:
     }
 
     bool lookup(int layer, const int32_t* ids, int k, core::ExpertTier::Lookup& lk, std::string& err) {
+        if (ssd_prefetch_) ssd_prefetch_->before_lookup(layer);
         if (!ssd_trace_) return tier_->lookup(layer, ids, k, lk, err);
         ssd_trace_->lookup_ns = SsdTrace::now_ns();
         ssd_trace_->wait_ns = 0;
@@ -1109,6 +1131,7 @@ private:
     TraceFile routes_;
     std::unique_ptr<SsdTrace> ssd_trace_;
     std::shared_ptr<core::ExpertTier> tier_;
+    std::unique_ptr<SsdPrefetch> ssd_prefetch_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
     std::vector<cudaGraphExec_t> share_g_;          // [layer * (kMaxK + 1) + experts on the card]: their launch and the shared expert's
     float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;

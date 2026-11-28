@@ -201,6 +201,7 @@ public:
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, std::vector<uint8_t>* file_only = nullptr);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
+    bool reads_via_file_cache() const { return reads_.is_open() && !reads_.unbuffered(); }
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
     /// Row i of `rows` (n_embd floats each) gets expert i's output. Started here, it runs on the pool's workers while
     /// the caller launches the GPUs' shares; finish_cpu joins it. `lk` and `rows` stay as they are until then.
