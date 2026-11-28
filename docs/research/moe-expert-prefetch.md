@@ -4,12 +4,16 @@ Research log. Hypothesis source: `ChatGPT_conversation.md` — use the MTP/DSpar
 drafter as a temporal lookahead to predict future routed experts and prefetch them
 from NVMe to RAM ahead of demand. Branch: `research/moe-ram-prefetch`.
 
+The [Windows follow-up](ds41-ssd-prefetch-windows.md) tests whether an input
+token's previous routes predict file reads before verification starts.
+
 ## Stand
 
 - `ssh max@10.8.0.3`: 2×RTX 5060 Ti 16 GB (experiments use 1), 61 GiB RAM,
   XPG MARS 980 BLADE NVMe (~2.8 GB/s effective expert-read throughput).
-- Model: `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt` (266 GB), 40 MoE layers ×
-  384 experts, top-6 routing, ~3.1 MB/expert blob. RAM tier: 118 slots/layer
+- Model: `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt` (266 GiB), 40 MoE layers ×
+  384 experts, top-6 routing. The pack of this name checked on Windows averages
+  10.21 MB per routed expert, consistent with the reported RAM allocation. RAM tier: 118 slots/layer
   (~45 GiB), profile-prefilled from `data/profiles/deepseek41-40x384.prof`.
 - Serve baseline (text, 256–320 tokens, greedy): ~13.5 t/s, expert cache hit
   28–49%, ssd 10–16% of routed experts.
@@ -71,16 +75,14 @@ total I/O = demand + speculative loads):
 | water-filling + LFU32 victim (cross-validated) | **−3.9% … −7.4%** | = demand |
 | **Belady oracle (upper bound)**            | **−36.6% (A), −54.7% (B)** | = demand |
 
-## Conclusions so far
+## Conclusions from the 118-slot replay
 
-1. **Predictive prefetch is a confirmed negative** on this hardware/workload:
-   every predictor's extra candidates are mostly already cached, saved demand
-   reads ≤1%, and the wasted reads cost 1.4–15× total I/O on an NVMe that is
-   already the bottleneck during decode (~2.8 GB/s). Latency is not the blocker
-   (a verify window is 75–300 ms, an expert read ~1–5 ms) — accuracy-on-misses
-   and I/O amplification are.
-2. The usable headroom is in **eviction**, not prefetch (Belady: −37…−55%), but
-   per-token routing-probability scores are a poor eviction signal: pure score
+1. The EWMA, Markov and ridge prefetch policies tested here saved ≤1% of demand
+   reads. Most extra candidates were already cached, and wrong candidates
+   increased total I/O to 1.4–15× baseline on a stand with ~2.8 GB/s of
+   effective expert-read throughput.
+2. The Belady eviction oracle reduced demand reads by 37–55%. Per-token
+   routing-probability scores were a poor eviction signal. Pure score
    eviction thrashes (+107% demand), predicted next-use-distance eviction also
    loses cross-workload (+8.5…41%), and protecting the static profile's top
    ranks is worse still (+5…31%). Recency (LRU) is a strong signal in these
@@ -89,9 +91,10 @@ total I/O = demand + speculative loads):
 3. Best directions (both additive, cross-validated on all three traces):
    per-layer capacity rebalancing (+3.3–6.0%; per-layer miss rates range
    5.8–26.9% under uniform 118 slots/layer) and LFU/Markov victim tie-breaks
-   (+1.4–2.6%); combined **+3.9–7.4% fewer demand reads**. Estimated at
-   ~1–2% t/s on the stand (demand reads ≈ 29/position × 3.1 MB on a saturated
-   ~2.8 GB/s link, partially overlapped).
+   (+1.4–2.6%); combined **+3.9–7.4% fewer demand reads**. The earlier
+   estimate of 1–2% higher tok/s used 3.1 MB per expert. Estimating elapsed
+   time requires the actual layer byte counts and the portion of file service
+   still exposed when the CPU needs the missing rows.
 4. Code check: the shipped RAM-tier victim selection **is** plain LRU
    (`policy::pick_victim`, `ExpertTier::read_misses`), so the simulations above
    compare against the real policy. Per-layer weights exist only for **VRAM**
@@ -133,8 +136,10 @@ t/s 14.03→14.53 (+3.6%). Single reps: direction consistent, magnitude noisy.
 
 **Discrepancy to resolve**: the warm-start *simulation* (chain trace A→B in one
 cache) still predicts +5–8% fewer misses warm, but the live warm A/B is flat.
-The sim lacks the VRAM promotion path (a repeat-misser within 64 tokens leaves
-the RAM stream for a VRAM home) — the prime suspect for the gap. Live text
+The sim omits VRAM promotion. In the default DS4.1 file-backed path an expert
+becomes eligible after 12 CPU uses, with counts halved every 128 verifier
+positions. A distinct expert is looked up once per layer and verifier window,
+including work on draft rows that are later rejected. Live text
 divergence between runs (see above) also makes the live demand stream differ
 per run, inflating measurement noise (±1.5 ssd-points vs a ~0.8-point expected
 effect warm).
