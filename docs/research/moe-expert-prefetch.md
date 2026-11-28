@@ -139,6 +139,31 @@ divergence between runs (see above) also makes the live demand stream differ
 per run, inflating measurement noise (±1.5 ssd-points vs a ~0.8-point expected
 effect warm).
 
+## Eviction quality: the reverse task (what predictor would eviction need?)
+
+Synthetic-victim sweep on the complete B/C traces (victim = argmax of true
+log next-use distance + σ·noise, or a uniform pick from the true top-q
+distance fraction):
+
+- The task is **forgiving**: a uniform pick from the true far 50% of
+  candidates already beats LRU by +17–20%; top-30% → +32%; Belady +40–41%.
+  LRU beats random eviction by ~30–38%.
+- **Kendall tau is the wrong quality metric**: LRU-2 scores tau=0.52 (better
+  than a σ=5 noisy oracle) yet loses to LRU (−10…−13%) — global rank
+  correlation rewards bulk ordering while eviction quality lives in the
+  extreme pick.
+- The aligned metric is the **picked victim's true distance percentile among
+  candidates**: LRU ≈ 0.50 (5% of picks land in the soonest 10%), LRU-2
+  ≈ 0.45 (7–9% in soonest 10%), the DSpark-hidden ridge ≈ 0.31–0.32 (**24% of
+  picks in the soonest 10%** — actively anti-predictive: tau −0.08…−0.12).
+  The ridge was trained on instantaneous routing probability; among cached
+  candidates that signal inverts — the lowest-scoring cached experts are often
+  the soonest reused.
+- Practical bar: a learned eviction policy must lift the mean pick percentile
+  from LRU's ~0.50 to ≳0.60 without a fat near tail. None of the tried
+  predictors (frequency, Markov, hidden-state ridge, LRU-2, phase/gap) clears
+  it; LFU32 stays at LRU's percentile and wins its +2% elsewhere (tie-breaks).
+
 ## Next steps
 
 - Model the VRAM promotion path in the sim and re-check the warm prediction.
