@@ -938,10 +938,10 @@ const uint8_t* ExpertTier::host_blob(int layer, int e) const {
     return nullptr;
 }
 
-void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading) {
+void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading, int begin, int end) {
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     int n = 0;
-    for (int i = 0; i < lk.k; ++i) {
+    for (int i = begin; i < std::min(lk.k, end); ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
         cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
         cpu_jobs_[n].blob = lk.host[i];
@@ -955,12 +955,13 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
     pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
 
-void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading) {
+void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading,
+                                  int begin, int end) {
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     const size_t n_embd = (size_t) s_.n_embd;
     bool quantized[kMaxWindow] = {};
     int n = 0;
-    for (int i = 0; i < lk.k; ++i) {
+    for (int i = begin; i < std::min(lk.k, end); ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
         cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
         cpu_jobs_[n].blob = lk.host[i];
@@ -1641,7 +1642,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     }
     if (blobs_.empty()) return true;
     read_ += (int64_t) blobs_.size();
-    reads_.start(blobs_);
+    reads_.start(blobs_, s_.pipeline_reads);
     return true;
 }
 

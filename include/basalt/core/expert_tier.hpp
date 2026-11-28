@@ -104,6 +104,7 @@ struct ExpertTierSpec {
         std::function<void()> ram_only;                         ///< no expert is left in the file
     } host;
     int ring_pieces = 0;
+    bool pipeline_reads = false;   ///< release the first file expert for CPU work before its batch finishes
     bool evict_main_copies = false;   ///< prefer RAM victims that also have a published main card slot
     uint64_t share_stride = 0;   ///< bytes between experts in a second card's prompt staging (the largest layer's)
     int share_max_tokens = 0;    ///< most tokens of a prompt chunk
@@ -202,15 +203,20 @@ public:
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, std::vector<uint8_t>* file_only = nullptr);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
+    bool pipeline_reads() const { return s_.pipeline_reads && blobs_.size() > 1; }
+    bool await_first_read() { return reads_.wait_first(); }
     bool reads_via_file_cache() const { return reads_.is_open() && !reads_.unbuffered(); }
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
     /// Row i of `rows` (n_embd floats each) gets expert i's output. Started here, it runs on the pool's workers while
     /// the caller launches the GPUs' shares; finish_cpu joins it. `lk` and `rows` stay as they are until then.
-    /// `reading` picks the experts being read instead of the others: they start once finish_cpu and await_reads returned.
-    void start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading = false);
+    /// `reading` picks file experts in [begin, end). Start them after await_reads, or run just the first released
+    /// expert after await_first_read, joining any previous CPU share before submitting the next one.
+    void start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading = false,
+                   int begin = 0, int end = kMaxK);
     /// The same over a window: `x` holds a row per token and each expert i runs over the rows `use[i]` names, into those
     /// rows of `rows`.
-    void start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading = false);
+    void start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading = false,
+                          int begin = 0, int end = kMaxK);
     void finish_cpu();
     /// The promotions' copies, and the second card's exchanges, wait for the bus to idle: mark_gap notes the point of
     /// `main` (a layer's sum) they start behind, and pump issues up to `pieces` promotion pieces there (and at most

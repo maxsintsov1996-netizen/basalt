@@ -55,15 +55,32 @@ bool FileReads::open(const std::string& path, int fd, std::string& err) {
     return true;
 }
 
-void FileReads::start(const std::vector<Blob>& blobs) {
+void FileReads::start(const std::vector<Blob>& blobs, bool publish_first) {
     {
         std::lock_guard<std::mutex> g(mu_);
         batch_ = blobs;
+        publish_first_ = publish_first && blobs.size() > 1;
+        first_ready_ = false;
         ready_ = true;
         done_ = false;
     }
     cv_.notify_all();
     started_ = true;
+}
+
+void FileReads::first_landed() {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        first_ready_ = true;
+    }
+    cv_.notify_all();
+}
+
+bool FileReads::wait_first() {
+    if (!started_ || !publish_first_) return false;
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return first_ready_ || done_; });
+    return first_ready_ && !done_;
 }
 
 bool FileReads::wait(std::string& err) {
@@ -94,7 +111,10 @@ void FileReads::run() {
 
 bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
     bool ok = true;
-    for (const Blob& b : blobs) ok = platform::pread_all(fd_, b.dst, b.bytes, b.off) && ok;
+    for (const Blob& b : blobs) {
+        ok = platform::pread_all(fd_, b.dst, b.bytes, b.off) && ok;
+        if (publish_first_ && &b == &blobs.front() && ok) first_landed();
+    }
     return ok;
 }
 
@@ -102,6 +122,7 @@ bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
 // A piece the unbuffered read fails goes through the file cache.
 bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     pieces_.clear();
+    size_t first_pieces = 0;
     for (const Blob& b : blobs) {
         const uint64_t end = b.off + b.bytes;
         for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
@@ -109,9 +130,19 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), b.dst + (lo - b.off)});
         }
+        if (publish_first_ && &b == &blobs.front()) first_pieces = pieces_.size();
     }
     bool ok = true;
-    const auto by_cache = [&](const Piece& p) { ok = platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip) && ok; };
+    size_t remaining = first_pieces;
+    bool first_ok = true;
+    const auto landed = [&](size_t i, bool success) {
+        ok = ok && success;
+        if (i < first_pieces) {
+            first_ok = first_ok && success;
+            if (--remaining == 0 && first_ok) first_landed();
+        }
+    };
+    const auto by_cache = [&](const Piece& p) { return platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip); };
     size_t next = 0;
     int in_flight = 0;
     int piece_of[kDepth];
@@ -124,7 +155,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
                 ++in_flight;
                 return;
             }
-            by_cache(pieces_[i]);
+            landed(i, by_cache(pieces_[i]));
         }
     };
     for (int buf = 0; buf < kDepth; ++buf) submit(buf);
@@ -134,10 +165,14 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         for (int c = 0; c < n; ++c) {
             if (done[c].tag == platform::DirectFile::WAKE_TAG) continue;
             const int buf = (int) done[c].tag;
-            const Piece& p = pieces_[(size_t) piece_of[buf]];
+            const size_t i = (size_t) piece_of[buf];
+            const Piece& p = pieces_[i];
             --in_flight;
-            if (done[c].ok && done[c].bytes >= p.skip + p.copy) std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
-            else by_cache(p);
+            bool success = true;
+            if (done[c].ok && done[c].bytes >= p.skip + p.copy)
+                std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
+            else success = by_cache(p);
+            landed(i, success);
             submit(buf);
         }
     }

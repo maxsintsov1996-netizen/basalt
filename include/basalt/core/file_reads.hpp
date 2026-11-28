@@ -37,9 +37,12 @@ public:
     /// there too (the reads are asynchronous either way); a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
 
-    /// Starts reading `blobs` (the previous batch was waited for). Their destinations stay untouched by the caller until `wait`.
-    void start(const std::vector<Blob>& blobs);
+    /// Starts reading `blobs` (the previous batch was waited for). With publish_first, wait_first may release the first
+    /// destination early. The caller leaves all other destinations untouched until wait.
+    void start(const std::vector<Blob>& blobs, bool publish_first = false);
     bool busy() const { return started_; }
+    /// True if the first blob is ready ahead of the batch. In either case wait still joins the reader and reports errors.
+    bool wait_first();
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
 
@@ -54,6 +57,7 @@ private:
     void run();
     bool read_direct(const std::vector<Blob>& blobs);
     bool read_buffered(const std::vector<Blob>& blobs);
+    void first_landed();
 
     platform::DirectFile direct_;
     int fd_ = -1;
@@ -64,6 +68,7 @@ private:
     std::condition_variable cv_;
     std::vector<Blob> batch_;
     bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
+    bool publish_first_ = false, first_ready_ = false;
     bool started_ = false;        ///< caller side: a batch is out
 };
 

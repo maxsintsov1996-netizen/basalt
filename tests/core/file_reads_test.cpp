@@ -49,19 +49,33 @@ int main() {
         std::vector<std::vector<uint8_t>> dst;
         std::vector<FileReads::Blob> blobs;
         for (size_t i = 0; i < sizeof(offs) / sizeof(offs[0]); ++i) dst.emplace_back(lens[i], 0);
-        for (size_t i = 0; i < dst.size(); ++i) blobs.push_back({offs[i], lens[i], dst[i].data()});
-        reads.start(blobs);
+        const size_t first = round == 2 ? 5 : 0;   // exercise a first blob spanning several concurrently read pieces
+        for (size_t j = 0; j < dst.size(); ++j) {
+            const size_t i = (first + j) % dst.size();
+            blobs.push_back({offs[i], lens[i], dst[i].data()});
+        }
+        const bool early = round != 0;
+        reads.start(blobs, early);
         CHECK(reads.busy());
+        if (reads.wait_first()) {
+            CHECK(early);
+            CHECK(std::memcmp(dst[first].data(), data.data() + offs[first], lens[first]) == 0);
+        }
         CHECK(reads.wait(err));
         CHECK(!reads.busy());
         for (size_t i = 0; i < dst.size(); ++i) CHECK(std::memcmp(dst[i].data(), data.data() + offs[i], lens[i]) == 0);
     }
-    // a blob past the end of the file fails the batch, and the next batch works again
+    // A failed first blob is never published. A valid first blob does not hide a later failure.
     std::vector<uint8_t> past(100);
-    reads.start({{kBytes - 50, 100, past.data()}});
-    CHECK(!reads.wait(err));
     std::vector<uint8_t> again(5000);
-    reads.start({{10, 5000, again.data()}});
+    reads.start({{kBytes - 50, 100, past.data()}, {10, 5000, again.data()}}, true);
+    CHECK(!reads.wait_first());
+    CHECK(!reads.wait(err));
+    reads.start({{10, 5000, again.data()}, {kBytes - 50, 100, past.data()}}, true);
+    if (reads.wait_first()) CHECK(std::memcmp(again.data(), data.data() + 10, 5000) == 0);
+    CHECK(!reads.wait(err));
+    reads.start({{10, 5000, again.data()}}, true);
+    CHECK(!reads.wait_first());
     CHECK(reads.wait(err));
     CHECK(std::memcmp(again.data(), data.data() + 10, 5000) == 0);
     CHECK(reads.wait(err));   // nothing out: returns at once

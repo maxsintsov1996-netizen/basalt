@@ -115,6 +115,8 @@ public:
         : m_(m), g_(m.geo()), ctx_((int) m.context()), fmt_(m.cache_format()), lat_b_(ctxp::latent_row_bytes(fmt_)),
           idx_b_(ctxp::index_row_bytes(fmt_)) {}
     ~KernelOps() override {
+        if (pipeline_batches_) basalt::log::info("basalt deepseek41", "SSD pipeline: scheduled first expert before joining batch in %llu of %llu multi-read layers",
+                                                (unsigned long long) pipeline_early_, (unsigned long long) pipeline_batches_);
         for (cudaGraphExec_t e : share_g_)
             if (e) cudaGraphExecDestroy(e);
         for (cudaEvent_t e : br_ev_)
@@ -858,12 +860,7 @@ public:
         weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
         // the CPU's share ran while the GPU works; its rows land in their rows
         if (cpu) join.now();
-        if (reading) {
-            if (!await_file_reads(err)) return false;
-            tier_->start_cpu_window(il, h_x_, lk, use, h_rows_, /*reading=*/true);
-            join.tier = tier_.get();
-            join.now();
-        }
+        if (reading && !run_file_experts(il, lk, use, err)) return false;
         if (cpu || reading) tier_->promote(il, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
@@ -1018,12 +1015,7 @@ public:
         weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
         // the CPU's share ran while the GPU works; its rows land in the router index's row
         if (cpu) join.now();
-        if (reading) {
-            if (!await_file_reads(err)) return false;
-            tier_->start_cpu(il, h_x_, lk, h_rows_, /*reading=*/true);
-            join.tier = tier_.get();
-            join.now();
-        }
+        if (reading && !run_file_experts(il, lk, nullptr, err)) return false;
         if (cpu || reading) tier_->promote(il, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
@@ -1073,12 +1065,32 @@ private:
         return tier_->lookup(layer, ids, k, lk, err, &ssd_trace_->file_only);
     }
 
-    bool await_file_reads(std::string& err) {
-        if (!ssd_trace_) return tier_->await_reads(err);
-        const uint64_t start = SsdTrace::now_ns();
-        const bool ok = tier_->await_reads(err);
-        ssd_trace_->wait_ns = SsdTrace::now_ns() - start;
-        return ok;
+    bool run_file_experts(int layer, const core::ExpertTier::Lookup& lk, const core::ExpertTier::Use* use,
+                          std::string& err) {
+        const auto compute = [&](int begin, int end) {
+            if (use) tier_->start_cpu_window(layer, h_x_, lk, use, h_rows_, true, begin, end);
+            else tier_->start_cpu(layer, h_x_, lk, h_rows_, true, begin, end);
+            tier_->finish_cpu();
+        };
+        const auto wait = [&](auto read) {
+            const uint64_t start = ssd_trace_ ? SsdTrace::now_ns() : 0;
+            const bool result = read();
+            if (ssd_trace_) ssd_trace_->wait_ns += SsdTrace::now_ns() - start;
+            return result;
+        };
+        int next = 0;
+        if (tier_->pipeline_reads()) {
+            ++pipeline_batches_;
+            if (wait([&] { return tier_->await_first_read(); })) {
+                // Submission order follows lookup order. A window's Use retains all rows of its first file expert.
+                next = (int) (std::find(lk.reading, lk.reading + lk.k, true) - lk.reading) + 1;
+                compute(0, next);
+                ++pipeline_early_;
+            }
+        }
+        if (!wait([&] { return tier_->await_reads(err); })) return false;
+        compute(next, lk.k);
+        return true;
     }
 
     /// What `to` queues from now on runs after what `from` has queued so far (a branch's fork or join).
@@ -1132,6 +1144,7 @@ private:
     TraceFile routes_;
     std::unique_ptr<SsdTrace> ssd_trace_;
     std::shared_ptr<core::ExpertTier> tier_;
+    uint64_t pipeline_batches_ = 0, pipeline_early_ = 0;
     std::unique_ptr<SsdPrefetch> ssd_prefetch_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
     std::vector<cudaGraphExec_t> share_g_;          // [layer * (kMaxK + 1) + experts on the card]: their launch and the shared expert's
