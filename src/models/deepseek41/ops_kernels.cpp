@@ -375,6 +375,7 @@ public:
             tier_->grow();
         }
         if (!ensure_tier(err)) return false;
+        if (routes_.is_open()) routes_.discard();   // a failed window can leave only its first layers buffered
         if (ssd_trace_) ssd_trace_->window(pos, tokens, T, *tier_);
         if (ssd_prefetch_) ssd_prefetch_->window(tokens, T);
         commit_window(pos, stream);
