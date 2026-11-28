@@ -831,8 +831,9 @@ void ExpertTier::begin_token(int n_tokens) {
 
 void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
 
-bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, std::vector<uint8_t>* file_only) {
     land(layer);
+    if (file_only) file_only_mask(layer, *file_only);
     const uint64_t now = ++tick_;
     lk.k = k;
     if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
@@ -922,6 +923,12 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
     if (!peers_.empty()) r.peer = peer_for(layer)->slot_ptr(layer, e);
     if (!r.peer && pinned(layer, e)) r.pinned = blob_of(layer, e);
     return r;
+}
+
+void ExpertTier::file_only_mask(int layer, std::vector<uint8_t>& bits) const {
+    bits.assign(((size_t) n_expert_ + 7) / 8, 0);
+    for (int e = 0; e < n_expert_; ++e)
+        if (!pinned(layer, e) && !held(layer, e)) bits[(size_t) e / 8] |= (uint8_t) (1u << (e % 8));
 }
 
 const uint8_t* ExpertTier::host_blob(int layer, int e) const {

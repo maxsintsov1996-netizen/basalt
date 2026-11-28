@@ -16,13 +16,13 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/ops.hpp"
+#include "models/deepseek41/ssd_trace.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
-#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -125,6 +125,17 @@ public:
 
     bool init(std::string& err) {
         const int nl = g_.n_layers;
+        const std::string& log = core::diagnostics().draft_log;
+        if (core::exp_flag("ssd_trace")) {
+            if (log.empty() || m_.sessions() != 1) {
+                err = "deepseek41: --exp ssd_trace=1 needs --draft-log FILE and one session";
+                return false;
+            }
+            ssd_trace_ = std::make_unique<SsdTrace>();
+            if (!ssd_trace_->open(log + ".ssd", nl, g_.n_expert, err)) return false;
+        }
+        if (core::exp_flag("route_trace") && !log.empty() && !routes_.open(log + ".routes", ssd_trace_ ? "wb" : "ab", err))
+            return false;
         int least = 0, greatest = 0;   // the branches can hold the chain up (the compressor, the selection): the top priority
         cudaDeviceGetStreamPriorityRange(&least, &greatest);
         for (cudaStream_t& s : br_)
@@ -342,7 +353,7 @@ public:
         return ensure_positions(pos0 + n_tokens, err) && batch_open(err) && batch_->compress_only(il, pos0, n_tokens, x, stream, err);
     }
 
-    bool stage_token(int64_t pos, int T, void* stream, std::string& err) override {
+    bool stage_token(int64_t pos, const int32_t* tokens, int T, void* stream, std::string& err) override {
         if (pos + T > ctx_) {
             err = "deepseek41: the position exceeds the context (" + std::to_string(ctx_) + " tokens)";
             return false;
@@ -358,6 +369,7 @@ public:
             tier_->grow();
         }
         if (!ensure_tier(err)) return false;
+        if (ssd_trace_) ssd_trace_->window(pos, tokens, T, *tier_);
         commit_window(pos, stream);
         if (T > 1) {
             win_pos0_ = pos;
@@ -731,16 +743,6 @@ public:
         }
         tier_->pump(il, 2 + T);   // what this layer's head leaves the bus of the promotions queued before it
         await_ids(st, T * K);
-        if (core::exp_flag("route_trace") && !core::diagnostics().draft_log.empty()) {
-            if (std::FILE* f = std::fopen((core::diagnostics().draft_log + ".routes").c_str(), "ab")) {
-                std::fwrite(&trace_pos_, sizeof trace_pos_, 1, f);
-                std::fwrite(&il, sizeof il, 1, f);
-                std::fwrite(&T, sizeof T, 1, f);
-                std::fwrite(&K, sizeof K, 1, f);
-                std::fwrite(h_ids_, sizeof(int32_t), (size_t) T * K, f);
-                std::fclose(f);
-            }
-        }
         int32_t uniq[kLookupK];
         int nu = 0;
         int uidx[kLookupK];   // [t * K + k] -> index in uniq
@@ -762,7 +764,7 @@ public:
                 ++us.nt;
             }
         core::ExpertTier::Lookup lk;
-        if (!tier_->lookup(il, uniq, nu, lk, err)) return false;
+        if (!lookup(il, uniq, nu, lk, err)) return false;
         const int n_fetched = tier_->fetch(il, lk);
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
         // experts it fetched over its own link are planned beside the ones it holds
@@ -837,7 +839,7 @@ public:
         // the CPU's share ran while the GPU works; its rows land in their rows
         if (cpu) join.now();
         if (reading) {
-            if (!tier_->await_reads(err)) return false;
+            if (!await_file_reads(err)) return false;
             tier_->start_cpu_window(il, h_x_, lk, use, h_rows_, /*reading=*/true);
             join.tier = tier_.get();
             join.now();
@@ -846,9 +848,10 @@ public:
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
         tier_->mark_gap(st);   // the promotions' copies start behind the sum
+        if (routes_.is_open() && !trace_routes(il, T, K, err)) return false;
         for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
         ids_read_ = false;
-        return true;
+        return !ssd_trace_ || ssd_trace_->layer(il, lk, il + 1 == g_.n_layers, err);
     }
 
     // Every id of the layer landed in the mapped ids (stage_ids writes them after the rows); the stream goes on meanwhile.
@@ -897,19 +900,8 @@ public:
         tier_->pump(il, 3);
         if (shared_out) await_ids(st, K);
         else cudaStreamSynchronize(st);
-        if (core::exp_flag("route_trace") && !core::diagnostics().draft_log.empty()) {
-            if (std::FILE* f = std::fopen((core::diagnostics().draft_log + ".routes").c_str(), "ab")) {
-                int one = 1;
-                std::fwrite(&trace_pos_, sizeof trace_pos_, 1, f);
-                std::fwrite(&il, sizeof il, 1, f);
-                std::fwrite(&one, sizeof one, 1, f);
-                std::fwrite(&K, sizeof K, 1, f);
-                std::fwrite(h_ids_, sizeof(int32_t), (size_t) K, f);
-                std::fclose(f);
-            }
-        }
         core::ExpertTier::Lookup lk;
-        if (!tier_->lookup(il, h_ids_, K, lk, err)) return false;
+        if (!lookup(il, h_ids_, K, lk, err)) return false;
         const int n_fetched = tier_->fetch(il, lk);
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
         // experts it fetched over its own link are planned beside the ones it holds
@@ -1006,7 +998,7 @@ public:
         // the CPU's share ran while the GPU works; its rows land in the router index's row
         if (cpu) join.now();
         if (reading) {
-            if (!tier_->await_reads(err)) return false;
+            if (!await_file_reads(err)) return false;
             tier_->start_cpu(il, h_x_, lk, h_rows_, /*reading=*/true);
             join.tier = tier_.get();
             join.now();
@@ -1015,9 +1007,10 @@ public:
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
         tier_->mark_gap(st);
+        if (routes_.is_open() && !trace_routes(il, 1, K, err)) return false;
         for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
         ids_read_ = false;
-        return true;
+        return !ssd_trace_ || ssd_trace_->layer(il, lk, il + 1 == g_.n_layers, err);
     }
     bool shared_expert(int il, const float* x, float* out, void* stream, std::string& err) override {
         return shared_impl(il, 1, x, out, stream, err);
@@ -1040,6 +1033,31 @@ public:
     }
 
 private:
+    bool trace_routes(int32_t il, int32_t T, int32_t K, std::string& err) {
+        routes_.append(&trace_pos_, 1);
+        routes_.append(&il, 1);
+        routes_.append(&T, 1);
+        routes_.append(&K, 1);
+        routes_.append(h_ids_, (size_t) T * K);
+        // Sessions can append to the same route trace. Publish each complete layer before another session can run.
+        return (m_.sessions() == 1 && il + 1 < g_.n_layers) || routes_.flush(err);
+    }
+
+    bool lookup(int layer, const int32_t* ids, int k, core::ExpertTier::Lookup& lk, std::string& err) {
+        if (!ssd_trace_) return tier_->lookup(layer, ids, k, lk, err);
+        ssd_trace_->lookup_ns = SsdTrace::now_ns();
+        ssd_trace_->wait_ns = 0;
+        return tier_->lookup(layer, ids, k, lk, err, &ssd_trace_->file_only);
+    }
+
+    bool await_file_reads(std::string& err) {
+        if (!ssd_trace_) return tier_->await_reads(err);
+        const uint64_t start = SsdTrace::now_ns();
+        const bool ok = tier_->await_reads(err);
+        ssd_trace_->wait_ns = SsdTrace::now_ns() - start;
+        return ok;
+    }
+
     /// What `to` queues from now on runs after what `from` has queued so far (a branch's fork or join).
     static bool after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
         return cudaEventRecord(ev, from) == cudaSuccess && cudaStreamWaitEvent(to, ev, 0) == cudaSuccess;
@@ -1088,6 +1106,8 @@ private:
     uint32_t join_seq_ = 0;                             // the value it was last armed with
     int64_t staged_pos_ = -1;
     int64_t trace_pos_ = -1;
+    TraceFile routes_;
+    std::unique_ptr<SsdTrace> ssd_trace_;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
     std::vector<cudaGraphExec_t> share_g_;          // [layer * (kMaxK + 1) + experts on the card]: their launch and the shared expert's

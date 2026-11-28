@@ -197,7 +197,8 @@ public:
     /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
-    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
+    /// If supplied, bit e of the diagnostic bitmap records a file-only expert after pending copies land and before demand.
+    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, std::vector<uint8_t>* file_only = nullptr);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
@@ -244,6 +245,8 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// Snapshot of the published tier placements without advancing pending copies: bit e is set if only the file holds e.
+    void file_only_mask(int layer, std::vector<uint8_t>& bits) const;
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;

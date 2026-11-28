@@ -1151,7 +1151,7 @@ private:
         hist_.insert(hist_.end(), tokens, tokens + T);
         {
             std::string se;
-            if (!ops_->stage_token(pos, T, stream_, se)) return fail(se);
+            if (!ops_->stage_token(pos, tokens, T, stream_, se)) return fail(se);
         }
         fused_ = true;
         staged_ = false;
@@ -1281,7 +1281,7 @@ private:
         hist_.insert(hist_.end(), tokens, tokens + T);
         {
             std::string se;
-            if (!ops_->stage_token(pos, T, st, se)) return fail(se);
+            if (!ops_->stage_token(pos, tokens, T, st, se)) return fail(se);
         }
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router
         const bool graphs = dump_dir_.empty() && ops_->graph_capable();

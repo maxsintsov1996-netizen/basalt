@@ -104,7 +104,7 @@ int main() {
     CHECK(fd >= 0);
     if (fd < 0) return 1;
 
-    for (int k : {1, 2, 3}) {
+    for (int k : {0, 1, 2, 3}) {
         core::ExpertTierSpec spec;
         spec.area = "basalt test";
         spec.name = "test";
@@ -117,7 +117,7 @@ int main() {
         spec.path = path;
         spec.fd = fd;
         spec.range = core::FileRange(path, 0, data.size());
-        spec.diag_tier_ram = kExperts;   // every expert in RAM: the slots are copies the stream moves
+        spec.diag_tier_ram = k == 0 ? 2 : kExperts;
         spec.diag_tier_vram = kSlots;
         spec.admit_uses = k;
         core::ExpertTier tier(spec);
@@ -135,6 +135,29 @@ int main() {
         CHECK(ok);
         if (!ok) return 1;
         CHECK(tier.slots() == (int64_t) kLayers * kSlots);
+
+        if (k == 0) {
+            // Two RAM places: protect the demanded resident, submit a repeated miss once, leave the third on the file.
+            const int32_t ids[] = {0, kSlots, kSlots + 2, kSlots + 2, kSlots + 3};
+            std::vector<uint8_t> before, at_lookup, after;
+            tier.file_only_mask(0, before);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, ids, 5, lk, err, &at_lookup));
+            CHECK(before == at_lookup);
+            CHECK(tier.await_reads(err));
+            tier.file_only_mask(0, after);
+            CHECK(before.size() == (kExperts + 7) / 8 && after.size() == before.size());
+            if (before.size() == (kExperts + 7) / 8 && after.size() == before.size()) {
+                for (int e = 0; e < kExperts; ++e) {
+                    const auto bit = [e](const std::vector<uint8_t>& m) { return (m[(size_t) e / 8] >> (e % 8)) & 1; };
+                    CHECK(bit(before) == (e >= kSlots + 2));
+                    CHECK(bit(after) == (e == kSlots + 1 || e >= kSlots + 3));
+                }
+            }
+            CHECK(!lk.reading[0] && !lk.reading[1] && lk.reading[2] && lk.reading[3] && !lk.reading[4]);
+            cudaFreeHost(h_rows);
+            continue;
+        }
 
         // single-expert lookups: the tier's hits equal the rule's, token by token
         Model model(k);
