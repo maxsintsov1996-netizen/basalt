@@ -343,3 +343,19 @@ demand path — the batch-boundary stall was already small there — but it
 removes the only wait left on the submit path, which is what a future
 prefetch stream would have to fight through. Candidate for default with
 E10 after review and a soak.
+
+## E12 — prefetch re-test on the new read path (E7 revisited)
+
+E7's negative prefetch verdict was re-checked on the E10+E11 pipeline
+(io_overlap on both sides; xl_prefetch adds its speculative reads).
+
+| mode | t/s | ssd% | reads/session |
+|------|----:|-----:|--------------:|
+| olap | 17.34 +- 1.55 | 7.97 | 33k |
+| olap + prefetch | **14.84 +- 1.63 (-14.4%)** | 6.92 | **70k (59% speculative)** |
+
+The faster pipeline halves prefetch's cost (-31% -> -14% t/s) and the
+speculative stream itself now overlaps cleanly (2.1x I/O, as E7), but
+the verdict stands: the reads still cost more than the -13% ssd share
+saves. Bandwidth-bound remains bandwidth-bound; prefetch of MoE experts
+on this stand stays a closed negative.
