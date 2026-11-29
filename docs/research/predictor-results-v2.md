@@ -109,3 +109,73 @@ probabilities at all.
 - Combine with per-layer capacity rebalancing (v1's −3.3…−6.0%).
 - Stronger MTP features: per-stage hidden states (only the last stage is
   traced today), draft-token embeddings as inputs to the probe.
+
+## E6 — round 2: cross-layer prediction and combinations
+
+Motivation: layer l's experts can be predicted *during* the window's
+execution, once layers < l have run — more information than the window
+boundary, and better matched to prefetch timing (a layer takes ~2–7.5 ms
+of compute; an expert read is ~1–5 ms).
+
+Findings (`e6_combined.py`, `e6_sim.py`):
+
+- Same-expert-id at layer l−Δ is random (0.015 r@6): expert spaces are
+  per-layer, the signal must be learned.
+- **Learned transition matrices** (ridge, multi-hot → multi-hot, per layer
+  pair) from same-window activations: l−1→l alone gives r@6 0.285 /
+  r@24 0.526 — a signal as strong as the whole history branch, and
+  orthogonal to it. Decay with distance is graceful: l−2 0.273/0.509,
+  l−3 0.263/0.491, l−5 0.239/0.452.
+- Feature-level fusion of history+cross-layer into one ridge is
+  **worse than either alone** (0.574 r@24); score-level convex blending
+  works. Best blend (val-tuned): **0.5·H3 + 0.5·XL** — M2's weight went
+  to 0: once same-window earlier layers are known, the drafter's hidden
+  states add nothing (MTP still matters at the window boundary, e.g. for
+  layers 0–1 and cross-window prefetch).
+  Test: r@6 **0.383**, r@12 0.556, r@24 **0.712**, r@48 0.827
+  (previous best 0.325/0.620/0.749 — +6/+9/+8 pts).
+- Logistic fusion (score features + layer one-hot, subsampled negatives):
+  much worse (r@24 0.561). Logit-space blend: identical to prob-space
+  (0.712). Per-prompt oracle α gives 0.714 — fixed α=0.5 is near-optimal;
+  the blend weight is not where the remaining headroom is.
+- E4 leave-one-domain-out for the winning blend: creative r@24 0.737,
+  code 0.652 (pooled test 0.712) — transfers across domains.
+- Prefetch-distance robustness (xl transitions restricted to distance
+  ≥ D): D≥1 0.712, D≥2 0.704, D≥4 0.687, D≥6 0.675 — a 4–6 layer lead
+  (≈8–45 ms) keeps nearly all of the gain.
+
+E6 sim, per-layer prefetch (Δ=2, S=118, causal — predictions for layer
+l+Δ use only layers ≤ l), pooled test set, LRU baseline miss 15.50%:
+
+| policy                    | vs LRU | total I/O |
+|---------------------------|-------:|----------:|
+| prefetch top-2 (b=2)      | −2.7%  | 2.23×     |
+| prefetch top-4 (b=4)      | −3.8%  | 3.48×     |
+| b=2 + hybrid eviction     | −3.1%  | 2.23×     |
+
+The window-level b=2 sim (−4…−8%) was optimistic: it scored with
+same-window information for all layers at once, which is not causal for
+early layers. Under strict per-layer causality the prefetch trade is
+−2.7% misses at ~2.2× I/O.
+
+Not run: GRU sequence model (the cross-layer branch already dominates
+the sequence-history signal a GRU would refine; poor expected marginal
+value), M2 compression (M2 left the winning blend entirely).
+
+## Updated conclusions
+
+1. The strongest predictor is **history + learned cross-layer
+   transitions** (r@24 0.712 test, domain-robust), and its cross-layer
+   half is inherently execution-time causal — prefetch can be decided
+   per layer during the window with a 4–6 layer lead at almost no recall
+   cost.
+2. MTP's role shrinks to the window boundary (first layers and
+   cross-window lookahead); inside the window the actual earlier layers
+   beat the drafter's approximation of them.
+3. Prefetch economics are still the bottleneck: the best causal prefetch
+   saves 2.7–3.8% of demand misses at 2.2–3.5× total I/O. Whether that
+   trade wins depends on NVMe idle capacity during decode — measurable
+   only in the engine.
+4. The eviction side is unchanged: score-based eviction thrashes,
+   LRU-among-low-prob is a small safe gain, capacity rebalancing (v1)
+   remains untested in v2's sim.
