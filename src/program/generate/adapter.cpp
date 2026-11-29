@@ -29,6 +29,7 @@
 #include <deque>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -70,7 +71,6 @@ int fatal_start_error(const std::string& text) {
 }
 
 bool g_diag_serial_prompt = false;   // --diag-serial-prompt
-std::FILE* g_diag_logits = nullptr;  // --diag-logits FILE: each decoded row's logits (the serial prompt and the last prompt token)
 int64_t g_n_vocab = 0;
 
 /// A picture's embedding block, placed before the prompt token at `at`.
@@ -94,7 +94,7 @@ struct AdapterTimes {
 bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t>& toks,
                     const std::vector<AdapterImage>& images, int32_t& next, int64_t& pos, AdapterTimes& tm,
                     std::string& err, float* logits = nullptr, size_t reuse = 0, bool report = false,
-                    const basalt::kernels::SamplerParams* sampling = nullptr) {
+                    const basalt::kernels::SamplerParams* sampling = nullptr, std::FILE* diag_logits = nullptr) {
     const auto t0 = Clock::now();
     pos = (int64_t) reuse;
     int64_t total = (int64_t) toks.size();
@@ -136,13 +136,13 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
                     one.pos = pos + t;
                     one.next_token = &row_next;
                     std::vector<float> row_logits;
-                    if (g_diag_logits) {
+                    if (diag_logits) {
                         row_logits.resize((size_t) g_n_vocab);
                         one.logits = row_logits.data();
                     }
                     r = sess.decode_window(one);
                     if (!r.ok()) break;
-                    if (g_diag_logits) std::fwrite(row_logits.data(), sizeof(float), row_logits.size(), g_diag_logits);
+                    if (diag_logits) std::fwrite(row_logits.data(), sizeof(float), row_logits.size(), diag_logits);
                     std::printf("R %lld %d\n", (long long) (pos + t), row_next);
                 }
                 pos += pr.n_tokens;
@@ -177,13 +177,13 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
         dr.next_token = &next;
         dr.sampling = sampling;   // the first token is draw 0
         std::vector<float> diag_row;
-        if (g_diag_logits && logits == nullptr) {
+        if (diag_logits && logits == nullptr) {
             diag_row.resize((size_t) g_n_vocab);
             logits = diag_row.data();
         }
         dr.logits = logits;
         r = sess.decode_window(dr);
-        if (r.ok() && g_diag_logits) std::fwrite(logits, sizeof(float), (size_t) g_n_vocab, g_diag_logits);
+        if (r.ok() && diag_logits) std::fwrite(logits, sizeof(float), (size_t) g_n_vocab, diag_logits);
         ++pos;
     }
     tm.prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -200,7 +200,7 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
 int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_t>& prompt, int64_t max_new,
                             const std::vector<int64_t>& stop_ids, const std::vector<std::string>& images,
                             const std::vector<int64_t>& image_at, const std::vector<int64_t>& oracle, bool teacher,
-                     const basalt::kernels::SamplerParams& sampling) {
+                     const basalt::kernels::SamplerParams& sampling, std::FILE* diag_logits) {
     if (images.size() != image_at.size()) {
         basalt::log::error("basalt generate", "every --image needs an --image-at");
         return 2;
@@ -231,7 +231,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     AdapterTimes tm;
     std::string err;
     const auto t0 = Clock::now();
-    if (!adapter_prompt(*sess, toks, blocks, next, pos, tm, err, nullptr, 0, false, &sampling)) {
+    if (!adapter_prompt(*sess, toks, blocks, next, pos, tm, err, nullptr, 0, false, &sampling, diag_logits)) {
         basalt::log::error("basalt generate", "%s", err.c_str());
         return 1;
     }
@@ -289,7 +289,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         dr.sampling = &window_sp;
         window_sp.counter = (uint64_t) made;   // row 0 draws token number `made`, so a seed gives one text at any window
         (T > 1 ? dr.row_tokens : dr.next_token) = rows.data();
-        if (g_diag_logits) {
+        if (diag_logits) {
             diag_rows.resize((size_t) cap * (size_t) g_n_vocab);
             dr.logits = diag_rows.data();
         }
@@ -310,7 +310,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
             ++offered_at[(size_t) k];
             accepted_at[(size_t) k] += k < a;
         }
-        if (g_diag_logits) std::fwrite(diag_rows.data(), sizeof(float), (size_t) (teacher ? T : a + 1) * (size_t) g_n_vocab, g_diag_logits);
+        if (diag_logits) std::fwrite(diag_rows.data(), sizeof(float), (size_t) (teacher ? T : a + 1) * (size_t) g_n_vocab, diag_logits);
         if (teacher) {
             // the expected text goes on whatever the picks: every row runs, and each pick that differs is counted
             for (int i = 0; i < T && !stop && made < max_new; ++i) {
@@ -356,7 +356,11 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
     }
     o.native_shards = {o.model};
     g_diag_serial_prompt = o.diag_serial_prompt;
-    if (!o.diag_logits.empty()) g_diag_logits = std::fopen(o.diag_logits.c_str(), "wb");
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> diag_logits(nullptr, &std::fclose);
+    if (!o.diag_logits.empty()) {
+        diag_logits.reset(basalt::platform::open_file_utf8(o.diag_logits, "wb"));
+        if (!diag_logits) return fatal_start_error("cannot open --diag-logits " + o.diag_logits);
+    }
     try {
         const basalt::GgufFile model_gguf(o.native_shards.front());
         std::string err = adapter->validate(model_gguf);
@@ -466,7 +470,13 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         sampler.draw_drafts = false;   // the reply follows the seed at any window (sampler.hpp)
         if (sampler.greedy) basalt::log::info("basalt generate", "sampling greedy");
         else basalt::log::info("basalt generate", "sampling temperature=%g top_k=%d top_p=%g seed=%llu", (double) sampler.temperature, sampler.top_k, (double) sampler.top_p, (unsigned long long) sampler.seed);
-        return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher, sampler);
+        const int status = adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at,
+                                            oracle, o.diag_teacher, sampler, diag_logits.get());
+        if (diag_logits) {   // finish the file before GPU teardown, reporting any earlier write error as well
+            const bool write_failed = std::ferror(diag_logits.get()) != 0;
+            if (std::fclose(diag_logits.release()) != 0 || write_failed) return fatal_start_error("failed writing --diag-logits " + o.diag_logits);
+        }
+        return status;
     } catch (const std::exception& e) {
         return fatal_start_error(e.what());
     }
