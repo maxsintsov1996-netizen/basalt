@@ -213,3 +213,38 @@ MTP-side improvements (draft acceptance), not extra reads.
 The `--exp xl_prefetch` gate stays on this branch as the experiment's
 record; per the gate convention it resolves here and should not ship
 upstream.
+
+## E8 — engine A/B of the eviction variants (hardware)
+
+Implementation (this branch, off by default):
+- `--exp ram_lfu=1,ram_weights=1` ("v1"): the RAM-tier victim by halved
+  lookup counts + per-layer slot spread by the water-filled weights
+  (cherry-picked from the v1 branch, conflict-resolved onto the new main).
+- `--exp xl_evict=1` ("xl"): the E6 predictor scores (no reads — the
+  xl_prefetch reads stay off) feed `policy::pick_victim_scored`: the RAM
+  victim is the LRU among the residents scoring in the bottom quartile.
+- "v1xl": both.
+
+Protocol: 8 sessions ABBA (off, v1, xl, v1xl, v1xl, xl, v1, off), 6
+unseen prompts each, greedy, peer mode. t/s and ssd% per request from
+the server log; total RAM-tier reads per session from the engine log.
+
+| mode | t/s | ssd% | reads/session |
+|------|----:|-----:|--------------:|
+| off  | 17.12 ± 1.61 | 7.84 ± 1.88 | 33592, 34474 |
+| v1   | 17.00 ± 1.41 | 7.44 ± 2.28 | 31938, 32167 |
+| xl   | 16.92 ± 1.34 | 7.74 ± 2.06 | 32839, 33667 |
+| v1xl | 16.82 ± 1.39 | 7.39 ± 2.05 | 30959, 31254 |
+
+**Reads are the clean metric** (tight within mode pairs): v1 −5.8%,
+xl −2.3%, v1xl **−8.6%** vs off — matching the sim scale (v1 sim:
+−3.9…−7.4%; v2 sim hybrid: −1…−2%). t/s is flat within noise
+(±0.15 against a 0.2–0.3 effect size): at ~34k reads of ~3.1 MB on a
+~2.8 GB/s link an 8.6% read cut is worth ~1 s over a ~7 min session,
+below the run-to-run spread of a single request. Cold starts show no
+separate effect in this configuration (ssd 11.2–12.0 across modes).
+
+Verdict: eviction wins are real, additive and free (no extra I/O, no
+measurable t/s cost) but small on this stand — worth shipping as
+defaults only with a broader trace base for the weights, per the
+gate-resolution convention.

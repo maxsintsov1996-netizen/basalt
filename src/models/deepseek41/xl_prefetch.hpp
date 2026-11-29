@@ -16,7 +16,7 @@ public:
     static constexpr int kReads = 2;    // experts prefetched per layer per window
     static constexpr int kScan = 32;    // score-ranked candidates looked at for the reads
 
-    bool load(const std::string& path, std::string& err);
+    bool load(const std::string& path, bool do_reads, std::string& err);
     bool active() const { return active_; }
     int n_layers() const { return L_; }
 
@@ -28,6 +28,7 @@ public:
 private:
     int L_ = 0, E_ = 0;
     bool active_ = false;
+    bool do_reads_ = true;   // false under --exp xl_evict=1 alone: score only, no reads
     std::vector<float> w3_;                              // history-probe weights, feature-major [6 * (1 + L)]
     std::vector<float> wx_;                              // transition-probe weights, block-per-layer [10 * (1 + L) + 3]
     std::vector<std::vector<std::vector<float>>> tr_;    // [distance slot][layer]: [src][dst] matrices (empty if none)

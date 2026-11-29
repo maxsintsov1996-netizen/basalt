@@ -232,6 +232,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (core::exp_flag("xl_evict")) {   // --exp xl_evict=1: the RAM victim by the predictor scores (LRU among the bottom quartile)
+        pscores_.assign((size_t) n_layers_ * n_expert_, 1.0f / n_expert_);
+        basalt::log::info(s_.area.c_str(), "RAM tier victim by predictor scores (--exp xl_evict)");
+    }
     if (core::exp_flag("ram_lfu")) {   // --exp ram_lfu=1: the RAM victim by halved lookup counts (the experiment's gate)
         vlooks_.assign((size_t) n_layers_ * n_expert_, 0);
         basalt::log::info(s_.area.c_str(), "RAM tier victim by halved lookup counts (--exp ram_lfu)");
@@ -1645,9 +1649,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        const int v = vlooks_.empty() ? core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k)
-                                      : core::policy::pick_victim_by_use(&ram_idx_[base], &stamp_[base], &vlooks_[base],
-                                                                         n_expert_, ids, k);
+        const int v = !pscores_.empty()
+                          ? core::policy::pick_victim_scored(&ram_idx_[base], &stamp_[base], &pscores_[base], n_expert_, ids, k)
+                          : vlooks_.empty() ? core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k)
+                                            : core::policy::pick_victim_by_use(&ram_idx_[base], &stamp_[base], &vlooks_[base],
+                                                                               n_expert_, ids, k);
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
@@ -1662,6 +1668,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
 }
 
 bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
+
+void ExpertTier::set_scores(int layer, const float* scores) {
+    if (pscores_.empty()) return;
+    std::memcpy(pscores_.data() + (size_t) layer * n_expert_, scores, (size_t) n_expert_ * sizeof(float));
+}
 
 bool ExpertTier::prefetch(int layer, const int32_t* ids, int k, std::string& err) {
     if (!reads_.is_open()) return true;   // every expert held: nothing to warm

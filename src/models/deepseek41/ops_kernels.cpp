@@ -308,9 +308,11 @@ public:
         trace_pos_ = pos;
         if (!xl_tried_) {
             xl_tried_ = true;
-            if (core::exp_flag("xl_prefetch") && !core::diagnostics().xl_model.empty()) {
+            const double xr = core::exp_flag("xl_prefetch"), xe = core::exp_flag("xl_evict");
+            if ((xr || xe) && !core::diagnostics().xl_model.empty()) {
                 std::string xerr;
-                if (!xl_.load(core::diagnostics().xl_model, xerr)) basalt::log::error("basalt deepseek41", "%s", xerr.c_str());
+                if (!xl_.load(core::diagnostics().xl_model, xr != 0.0, xerr))
+                    basalt::log::error("basalt deepseek41", "%s", xerr.c_str());
             }
         }
         if (xl_.active()) xl_.window_start();

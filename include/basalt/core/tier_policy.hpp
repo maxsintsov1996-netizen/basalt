@@ -299,4 +299,50 @@ inline int pick_victim_by_use(const int32_t* idx, const uint64_t* stamp, const u
     return best;
 }
 
+/// pick_victim by a prediction score: the least recently used among the residents scoring in the bottom quartile.
+/// Same shape as pick_victim. scores[e] is the predicted use probability of resident expert e.
+inline int pick_victim_scored(const int32_t* idx, const uint64_t* stamp, const float* scores, int n_expert, const int* busy,
+                              int n_busy) {
+    int n = 0;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0) continue;
+        bool skip = false;
+        for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
+        if (!skip) ++n;
+    }
+    if (n == 0) return -1;
+    const float q = 0.25f;
+    int target = n / 4 > 0 ? n / 4 : 1;   // the bottom quartile by score
+    int best = -1, seen = 0;
+    float cutoff = 0.0f;
+    // the score cutoff of the quartile, selection-sort style over the residents
+    {
+        int cnt = 0;
+        float lo = 1e30f;
+        // find the target-th smallest score among residents
+        // (n <= 384 here: a full pass per threshold step is cheap enough)
+        std::vector<float> rs;
+        rs.reserve((size_t) n);
+        for (int e = 0; e < n_expert; ++e) {
+            if (idx[e] < 0) continue;
+            bool skip = false;
+            for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
+            if (!skip) rs.push_back(scores[e]);
+        }
+        std::nth_element(rs.begin(), rs.begin() + (target - 1), rs.end());
+        cutoff = rs[(size_t) (target - 1)];
+        (void) cnt; (void) lo; (void) q;
+    }
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0 || scores[e] > cutoff) continue;
+        bool skip = false;
+        for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
+        if (skip) continue;
+        ++seen;
+        if (best < 0 || stamp[e] < stamp[best]) best = e;
+    }
+    (void) seen;
+    return best;
+}
+
 }  // namespace basalt::core::policy

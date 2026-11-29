@@ -23,7 +23,8 @@ bool read_vec(std::FILE* f, std::vector<T>& v, size_t n) {
 
 }  // namespace
 
-bool XlPrefetch::load(const std::string& path, std::string& err) {
+bool XlPrefetch::load(const std::string& path, bool do_reads, std::string& err) {
+    do_reads_ = do_reads;
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
         err = "xl_prefetch: cannot open " + path;
@@ -136,6 +137,8 @@ void XlPrefetch::layer_routed(int layer, const int32_t* ids, int k, core::Expert
         }
     }
     for (int e = 0; e < E_; ++e) sc_[e] += 0.5f * sig(xl[(size_t) e]);
+    tier.set_scores(t, sc_.data());
+    if (!do_reads_) return;
     std::iota(order_.begin(), order_.end(), 0);
     std::partial_sort(order_.begin(), order_.begin() + kScan, order_.end(),
                       [&](int32_t a, int32_t b) { return sc_[a] > sc_[b]; });
