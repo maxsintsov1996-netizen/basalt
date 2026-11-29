@@ -9,6 +9,7 @@
 #include "basalt/platform/direct_file.hpp"
 
 #include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -37,10 +38,10 @@ public:
     /// there too (the reads are asynchronous either way); a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
 
-    /// Starts reading `blobs` (the previous batch was waited for). Their destinations stay untouched by the caller until `wait`.
+    /// Starts reading `blobs` (blocks once kQueue batches are out). Their destinations stay untouched by the caller until `wait`.
     void start(const std::vector<Blob>& blobs);
-    bool busy() const { return started_; }
-    /// The batch has landed; false (with `err`) when a blob could not be read.
+    bool busy() const { return submitted_ != completed_; }
+    /// Everything handed to `start` has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
 
 private:
@@ -50,21 +51,26 @@ private:
         uint32_t skip = 0;        ///< bytes of the read before the wanted ones
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
+        bool direct = false;      ///< lands in dst without a staging copy (the io gates)
+        int seq = 0;              ///< the piece's batch in the stream (index of remaining_)
     };
     void run();
-    bool read_direct(const std::vector<Blob>& blobs);
+    bool pump();                          ///< every queued batch read, consecutive ones overlapping in flight
+    void build(const std::vector<Blob>& blobs);   ///< one queued batch appended to the piece stream
     bool read_buffered(const std::vector<Blob>& blobs);
 
     platform::DirectFile direct_;
     int fd_ = -1;
-    uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
-    std::vector<Piece> pieces_;
+    uint8_t* stage_ = nullptr;    ///< depth_ aligned buffers of one piece each
+    int depth_ = 16;              ///< pieces in flight (32 under the io gates)
+    std::vector<Piece> pieces_;   ///< the stream's pieces (pump local)
+    std::deque<int> remaining_;   ///< pieces left per batch in the stream
+    std::deque<std::vector<Blob>> queue_;   ///< batches handed over, not yet built
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::vector<Blob> batch_;
-    bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
-    bool started_ = false;        ///< caller side: a batch is out
+    bool ok_ = true, quit_ = false;
+    size_t submitted_ = 0, completed_ = 0;  ///< batches handed over / landed (wait: submitted == completed)
 };
 
 }  // namespace basalt::core

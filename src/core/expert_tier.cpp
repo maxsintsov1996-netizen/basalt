@@ -4,6 +4,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/exact_slots.hpp"
 
 #include "basalt/core/load_progress.hpp"
@@ -232,6 +233,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (core::exp_flag("io_overlap")) {   // --exp io_overlap=1: read batches overlap; in-flight slots tracked
+        in_read_.assign((size_t) n_layers_ * n_expert_, 0);
+        basalt::log::info(s_.area.c_str(), "overlapping RAM-tier read batches (--exp io_overlap)");
+    }
     // what the start picked by itself, on the server's auto line; the RAM floor the tier left free
     std::printf("auto flags: resident %.1f GB, pool-workers %d\n",
                 (double) one_each_ram * cover_ / 1e9, pool_->workers());   // the server keeps the words after the name
@@ -1606,10 +1611,15 @@ void ExpertTier::grow() {
 }
 
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
-    if (!await_reads(err)) return false;
+    if (in_read_.empty() && !await_reads(err)) return false;   // --exp io_overlap=1: the batches queue instead
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
     blobs_.clear();
+    std::vector<int> busy;   // the overlap gate: a read filling a slot keeps the slot out of the victim's reach
+    if (!in_read_.empty())
+        for (int e = 0; e < n_expert_; ++e)
+            if (in_read_[base + e]) busy.push_back(e);
+    busy.insert(busy.end(), ids, ids + k);
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
         const int e = ids[i];
@@ -1617,10 +1627,15 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
-        if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+        if (!in_read_.empty() && in_read_[base + e]) {   // an earlier batch is already filling it
+            reading[i] = true;
+            continue;
+        }
+        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, busy.data(), (int) busy.size());
+        if (v < 0) continue;   // every place holds one of the busy ids: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
+        if (!in_read_.empty()) in_read_[base + e] = 1;   // until await_reads, this slot stays out of the victim's reach
         blobs_.push_back({s_.range.offset + el.offset + (uint64_t) e * el.blob_bytes, el.blob_bytes,
                           ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
         reading[i] = true;
@@ -1631,7 +1646,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     return true;
 }
 
-bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
+bool ExpertTier::await_reads(std::string& err) {
+    const bool ok = reads_.wait(err);
+    if (ok && !in_read_.empty()) std::fill(in_read_.begin(), in_read_.end(), 0);
+    return ok;
+}
 
 void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20; }
 
