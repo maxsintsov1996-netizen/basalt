@@ -50,6 +50,7 @@ private:
         uint32_t skip = 0;        ///< bytes of the read before the wanted ones
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
+        bool direct = false;      ///< lands in dst without a staging copy (--exp io_direct_slot=1)
     };
     void run();
     bool read_direct(const std::vector<Blob>& blobs);
@@ -57,7 +58,8 @@ private:
 
     platform::DirectFile direct_;
     int fd_ = -1;
-    uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
+    uint8_t* stage_ = nullptr;    ///< depth_ aligned buffers of one piece each
+    int depth_ = 16;              ///< pieces in flight (32 under --exp io_direct_slot=1)
     std::vector<Piece> pieces_;
     std::thread thread_;
     std::mutex mu_;

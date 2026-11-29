@@ -284,3 +284,35 @@ mechanics. Fixes (direct-to-slot reads, batch overlap with a
 victim-safe rule, deeper submission) would both lower demand-miss
 latency and reopen the prefetch question — E7's negative verdict is
 valid for the pipeline as it stands, not for the disk.
+
+## E10 — direct-to-slot reads: +3.9% t/s (hardware A/B)
+
+`--exp io_direct_slot=1` (src/core/file_reads.cpp): a read piece whose
+file offset, length and destination satisfy the O_DIRECT alignment
+contract (4096) is submitted straight into its RAM-tier slot instead of
+landing in a staging buffer and being memcpy'd; the in-flight depth
+rises 16 -> 32 pieces (32 MiB) since no staging buffer gates it. The
+expert blobs are 775x4096 B and the RAM spans are page-aligned, so in
+practice every piece takes the direct path; the staged fallback covers
+any future misaligned blob. Off by default, fast path unchanged.
+
+A/B: ABBA (off/io/io/off), 6 unseen prompts per session, greedy, peer
+mode, fresh server each session.
+
+| mode | t/s | ssd% |
+|------|----:|-----:|
+| off  | 16.73 +- 1.44 | 8.05 |
+| io   | **17.38 +- 1.58 (+3.9%)** | 8.01 |
+
+Per-prompt delta +2.8... +5.4%, direction consistent in every pair;
+reads and ssd unchanged (same misses, faster service). The demand-read
+stall was worth ~4% of decode even at an 8% ssd share. Per the
+gate-resolution convention this gate is a pure-win candidate for
+becoming the default path (after review and a soak).
+
+Remaining read-path headroom: batches still serialize per MoE layer
+(`read_misses` opens with `await_reads`); overlapping consecutive
+batches needs a victim-safe rule (never evict a slot whose read is in
+flight) and is the next candidate. The startup bulk path
+(FileExpertSource, 4.92 GB/s) uses the same staging shape and would
+gain from the same treatment.
