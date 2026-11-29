@@ -543,6 +543,7 @@ std::vector<LogBlock> read_draft_log(const std::string& path) {
     std::ifstream f(path);
     std::string line;
     while (std::getline(f, line)) {
+        if (f.eof()) break;   // a partial final W can already contain six parseable fields
         if (line.rfind("R ", 0) == 0) {
             blocks.emplace_back();
         } else if (line.rfind("W ", 0) == 0 && !blocks.empty()) {
@@ -602,9 +603,10 @@ double prefill_wall_ts(const Done& d) {
     const double w = d.first_token_s > 0 ? d.first_token_s : d.wall_s;
     return w > 0 ? (double) d.prompt / w : 0.0;
 }
-// windows the draft log did not show are estimated as tokens minus accepted drafts
-double window_count(const Result& r) {
-    return r.win.present ? (double) r.win.windows : (double) std::max<long long>(r.d.generated - r.d.accepted, 1);
+// The last window can end partway through its accepted tokens. Older engines need the log or an estimate.
+long long window_count(const Result& r) {
+    if (r.d.windows >= 0) return r.d.windows;
+    return r.win.present ? r.win.windows : std::max<long long>(r.d.generated - r.d.accepted, 1);
 }
 
 struct KldGate {
@@ -1198,7 +1200,13 @@ int main(int argc, char** argv) {
                 basalt::log::warn("basalt-bench", "the draft log has %zu request blocks for %d requests: window statistics skipped",
                              blocks.size(), n_requests);
             }
-            for (size_t k = 0; k < order.size(); ++k) results[order[k]].win = window_stats(blocks[k]);
+            for (size_t k = 0; k < order.size(); ++k) {
+                Result& r = results[order[k]];
+                if (r.d.windows >= 0 && (long long) blocks[k].size() != r.d.windows)
+                    basalt::log::warn("basalt-bench", "%s (run %d): draft log has %zu of %lld windows, skipping per-width statistics",
+                                      r.name.c_str(), r.run, blocks[k].size(), r.d.windows);
+                else r.win = window_stats(blocks[k]);
+            }
         }
     }
 
@@ -1690,18 +1698,22 @@ int main(int argc, char** argv) {
                 j.key("drafted"); j.integer(r.d.offered);
                 j.key("accepted"); j.integer(r.d.accepted);
                 j.key("acceptance_pct"); j.num(r.d.offered > 0 ? 100.0 * (double) r.d.accepted / (double) r.d.offered : 0.0);
-                j.key("tokens_per_pass"); j.num(r.d.generated > r.d.accepted ? (double) r.d.generated / (double) (r.d.generated - r.d.accepted) : 0.0);
-                j.key("mean_draft_len"); j.num(r.d.offered > 0 ? (double) r.d.offered / window_count(r) : 0.0);
+                const long long windows = window_count(r);
+                const long long passes = r.d.windows >= 0 ? r.d.windows : r.d.generated - r.d.accepted;
+                j.key("tokens_per_pass"); j.num(passes > 0 ? (double) r.d.generated / passes : 0.0);
+                j.key("mean_draft_len"); j.num(windows > 0 ? (double) r.d.offered / windows : 0.0);
                 j.key("finish"); j.str(r.d.finish);
                 j.key("hit_pct"); j.num(r.d.lookups > 0 ? 100.0 * (double) r.d.hits / (double) r.d.lookups : 0.0);
                 j.key("hits"); j.integer(r.d.hits);
                 j.key("lookups"); j.integer(r.d.lookups);
+                if (windows_on && (r.d.windows >= 0 || r.win.present)) {
+                    j.key("windows"); j.integer(windows);
+                    j.key("ms_per_window"); j.num(windows > 0 ? r.d.decode_ms / windows : 0.0);
+                    j.key("passes_per_s"); j.num(r.d.decode_ms > 0 ? 1000.0 * windows / r.d.decode_ms : 0.0);
+                }
                 if (r.win.present) {
-                    j.key("windows"); j.integer(r.win.windows);
                     j.key("mean_t"); j.num(r.win.mean_t);
                     j.key("tokens_per_window"); j.num(r.win.tokens_per_window);
-                    j.key("ms_per_window"); j.num(r.d.decode_ms / (double) r.win.windows);
-                    j.key("passes_per_s"); j.num(1000.0 * (double) r.win.windows / r.d.decode_ms);
                     j.key("mix_verify_ms"); j.num(r.win.mix);
                     j.key("verify_ms_by_t");
                     j.begin_obj();

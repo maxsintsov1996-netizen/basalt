@@ -699,10 +699,10 @@ public:
         // the request begins: start the expert accounting over, then take the baseline (now all zeroes)
         rt_.session().reset_expert_counts();
         counts0_ = rt_.session().expert_counts();
-        draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
-        if (draft_log_ != nullptr) {
-            std::fprintf(draft_log_, "R temp=%g S=%d\n", (double) req_temperature, max_window());
-            std::fflush(draft_log_);
+        draft_log = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
+        if (draft_log != nullptr) {
+            std::fprintf(draft_log, "R temp=%g S=%d\n", (double) req_temperature, max_window());
+            std::fflush(draft_log);
         }
     }
     int max_window() const { return rt_.session().max_window(); }
@@ -867,11 +867,11 @@ public:
     }
     bool draft_fatal() const { return false; }
     void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point) {
-        if (draft_log_ == nullptr) return;
+        if (draft_log == nullptr) return;
         const auto msd = [](Clock::time_point x, Clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
-        std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : 0, msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
-        for (float c : window_conf_) std::fprintf(draft_log_, " %.4f", (double) c);
-        std::fputc('\n', draft_log_);
+        std::fprintf(draft_log, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : 0, msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
+        for (float c : window_conf_) std::fprintf(draft_log, " %.4f", (double) c);
+        std::fputc('\n', draft_log);
     }
     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
         if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
@@ -979,7 +979,6 @@ private:
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
-    FILE* draft_log_ = nullptr;
     basalt::model::ModelSession::ExpertCounts counts0_;
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on

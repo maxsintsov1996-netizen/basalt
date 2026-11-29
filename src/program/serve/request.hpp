@@ -115,6 +115,7 @@ protected:
     int64_t draft_offered{};
     int64_t draft_accepted{};
     int64_t windows{};   ///< the decode windows this run took, for DONE (the server's tokens per window)
+    std::FILE* draft_log{};   ///< --draft-log, flushed once the request's decode clock stops
     double decode_ms{};
     Clock::time_point d0{};
     int64_t fresh{};

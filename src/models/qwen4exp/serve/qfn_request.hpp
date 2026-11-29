@@ -99,7 +99,6 @@ private:
     std::atomic<int> adapt_go{0};
     void* user_c{};
     void* user_o{};
-    FILE* draft_log{};
     FILE* tk_log{};
     float wprob[16]{};
     int wprob_n{};

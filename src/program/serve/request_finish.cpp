@@ -46,6 +46,7 @@ bool Request::leave_in_slot() {
 
 Flow Request::complete() {
     decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+    if (draft_log && std::fflush(draft_log) != 0) basalt::log::warn("basalt serve", "failed to flush the draft log");
     if (const Flow flow = complete_begin(); flow != Flow::proceed) return flow;
     if (!cancelled) {
         // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from

@@ -40,8 +40,15 @@ int stand_in(const std::string& mode) {
     if (mode == "die") return 1;
     std::printf("INFO batch_slots=1\nREADY 4096 stop\n");
     std::fflush(stdout);
-    for (std::string line; std::getline(std::cin, line);)
+    for (std::string line; std::getline(std::cin, line);) {
         if (line.rfind("QUIT", 0) == 0) break;
+        if (line.rfind("GEN ", 0) == 0) {
+            // First exercise a last-window cut (5 picks, 3 drafts accepted in 3 windows), then an older DONE.
+            if (line.rfind("GEN 5 ", 0) == 0) std::puts("DONE 5 1 0 9 length 3 4 0 0 0 0 0 0 1 0 3");
+            else std::puts("DONE 1 1 0 1 length 0 0");
+            std::fflush(stdout);
+        }
+    }
     return 0;
 }
 
@@ -68,6 +75,9 @@ int main(int argc, char** argv) {
         check(up, "an error line in a healthy start does not fail it", err);
         check(e.info["batch_slots"] == "1", "the INFO line is read", e.info["batch_slots"]);
         check(e.info.count("lossy") == 0, "a start without lossy flags reports none");
+        basalt::program::Done done;
+        check(up && e.request("", 5, {1}, done) && done.windows == 3, "DONE carries the exact windows of a capped reply");
+        check(up && e.request("", 1, {1}, done) && done.windows == -1, "an older DONE leaves the window count unknown");
         e.stop();
         check(read_all(log).find("error: a swap failed") != std::string::npos, "the error line is in the log");
         std::filesystem::remove(log);

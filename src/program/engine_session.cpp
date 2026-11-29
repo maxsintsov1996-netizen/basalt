@@ -153,6 +153,7 @@ bool Engine::request(const std::string& keys, long long max_new, const std::vect
             if (f.size() > 8) d.reused = std::atoll(f[8].c_str());
             if (f.size() > 10) { d.hits = std::atoll(f[9].c_str()); d.lookups = std::atoll(f[10].c_str()); }
             if (f.size() > 14) d.read_n = std::atoll(f[14].c_str());
+            if (f.size() > 16) d.windows = std::atoll(f[16].c_str());
             d.ok = true;
             return true;
         } else if (line.rfind("ERR", 0) == 0) {
