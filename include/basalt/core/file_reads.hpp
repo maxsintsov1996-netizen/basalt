@@ -1,9 +1,7 @@
 // include/basalt/core/file_reads.hpp - expert blobs read from the pack into RAM places, off the caller's thread.
 //
-// A lookup that routes to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
-// around the OS file cache (platform::DirectFile) in aligned pieces staged through a few buffers, so the CPU never
-// faults the file in a page at a time and the file cache does not compete with the RAM tier for memory. A file system
-// that refuses unbuffered reads is read through the file cache instead.
+// A lookup reads each file-only expert into a RAM-tier slot. DirectFile issues aligned pieces asynchronously.
+// Eligible pieces can land directly in the slot. Others land in aligned staging buffers and are copied into place.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
@@ -39,6 +37,7 @@ public:
     /// there too (the reads are asynchronous either way); a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return unbuffered_.load(std::memory_order_relaxed); }
 
+    /// One caller owns submission and acknowledgement. It can queue multiple batches before waiting once for the group.
     /// Starts reading `blobs` (blocks once kQueue batches are out). Their destinations stay untouched by the caller until `wait`.
     void start(const std::vector<Blob>& blobs);
     /// A start the caller has not yet acknowledged with wait, even if the bytes have landed.
