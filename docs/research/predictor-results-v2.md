@@ -179,3 +179,37 @@ value), M2 compression (M2 left the winning blend entirely).
 4. The eviction side is unchanged: score-based eviction thrashes,
    LRU-among-low-prob is a small safe gain, capacity rebalancing (v1)
    remains untested in v2's sim.
+
+## E7 — engine A/B of per-layer prefetch (hardware)
+
+Implementation (this branch, off by default): `--exp xl_prefetch=1` +
+`--xl-model FILE` load a predictor pack (the E6 blend: history probes +
+cross-layer transitions, D>=2). At each MoE layer's routing the engine
+scores layer l+2 and prefetches its top-2 non-resident experts via
+`ExpertTier::prefetch` (RAM-tier reads without use-stamping). Pack export:
+`tools/research/analysis` (xl_pack.bin, 65 MiB).
+
+Protocol: ABBA sessions (off/on/on/off), 6 unseen test prompts per
+session, greedy, peer mode; per-request t/s and ssd% from the server
+log, reads from the engine log's TIER final.
+
+| | t/s | ssd% of routed | reads/session |
+|---|---:|---:|---:|
+| off (2 sessions) | 16.9, 17.0 | 7.9, 8.1 | 34k |
+| **on (2 sessions)** | **11.7, 11.8** | 7.3, 7.05 | **74k (60% speculative)** |
+
+Per prompt the t/s drop is consistent (27–38%).
+
+**Verdict: confirmed negative on hardware.** The prefetch works as
+designed (ssd share −10% relative) but its reads nearly double the NVMe
+traffic, and the link is the decode bottleneck: −31% t/s for −10% ssd.
+The sim's 2.2x I/O prediction matched the live 2.18x. Prefetch of MoE
+experts on this stand is bandwidth-bound, not latency-bound, so no
+predictor accuracy can make it win here: each avoided demand miss saves
+one read, each speculation costs one. The usable headroom remains where
+v1 and the v2 sims pointed: eviction policy and per-layer capacity, plus
+MTP-side improvements (draft acceptance), not extra reads.
+
+The `--exp xl_prefetch` gate stays on this branch as the experiment's
+record; per the gate convention it resolves here and should not ship
+upstream.

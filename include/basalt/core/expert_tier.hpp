@@ -203,6 +203,8 @@ public:
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
+    /// Warms the RAM tier for the given experts of a layer without stamping uses or starting fetches: a prefetch on a prediction.
+    bool prefetch(int layer, const int32_t* ids, int k, std::string& err);
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
     /// Row i of `rows` (n_embd floats each) gets expert i's output. Started here, it runs on the pool's workers while
     /// the caller launches the GPUs' shares; finish_cpu joins it. `lk` and `rows` stay as they are until then.
@@ -462,6 +464,7 @@ private:
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier
+    int64_t prefetch_read_ = 0;             ///< of them, started by ExpertTier::prefetch
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card

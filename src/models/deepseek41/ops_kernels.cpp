@@ -2,6 +2,7 @@
 // (window ring, compressor, indexer, query path, sparse MQA, grouped output) with per-layer state owned here.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "models/deepseek41/xl_prefetch.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
@@ -305,6 +306,14 @@ public:
 
     void begin_token(int64_t pos, int n_tokens) override {
         trace_pos_ = pos;
+        if (!xl_tried_) {
+            xl_tried_ = true;
+            if (core::exp_flag("xl_prefetch") && !core::diagnostics().xl_model.empty()) {
+                std::string xerr;
+                if (!xl_.load(core::diagnostics().xl_model, xerr)) basalt::log::error("basalt deepseek41", "%s", xerr.c_str());
+            }
+        }
+        if (xl_.active()) xl_.window_start();
         if (tier_) tier_->begin_token(n_tokens);
     }
     void end_window() override {
@@ -741,6 +750,7 @@ public:
                 std::fclose(f);
             }
         }
+        if (xl_.active()) xl_.layer_routed(il, h_ids_, T * K, *tier_);
         int32_t uniq[kLookupK];
         int nu = 0;
         int uidx[kLookupK];   // [t * K + k] -> index in uniq
@@ -908,6 +918,7 @@ public:
                 std::fclose(f);
             }
         }
+        if (xl_.active()) xl_.layer_routed(il, h_ids_, K, *tier_);
         core::ExpertTier::Lookup lk;
         if (!tier_->lookup(il, h_ids_, K, lk, err)) return false;
         const int n_fetched = tier_->fetch(il, lk);
@@ -1088,6 +1099,8 @@ private:
     uint32_t join_seq_ = 0;                             // the value it was last armed with
     int64_t staged_pos_ = -1;
     int64_t trace_pos_ = -1;
+    XlPrefetch xl_;
+    bool xl_tried_ = false;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
     std::vector<cudaGraphExec_t> share_g_;          // [layer * (kMaxK + 1) + experts on the card]: their launch and the shared expert's

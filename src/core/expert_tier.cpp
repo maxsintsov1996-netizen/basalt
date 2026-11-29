@@ -1633,6 +1633,15 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
 
 bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
 
+bool ExpertTier::prefetch(int layer, const int32_t* ids, int k, std::string& err) {
+    if (!reads_.is_open()) return true;   // every expert held: nothing to warm
+    bool reading[kMaxK];
+    const int64_t before = read_;
+    if (!read_misses(layer, ids, k, reading, err)) return false;
+    prefetch_read_ += read_ - before;
+    return true;
+}
+
 void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20; }
 
 void ExpertTier::report(const char* tag) const {
@@ -1642,8 +1651,9 @@ void ExpertTier::report(const char* tag) const {
                  (long long) n, 100.0 * (double) hits_ / (double) n, 100.0 * (double) peer_hits_ / (double) n, 100.0 * (double) fetched_ / (double) n,
                  100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_);
     if (reads_.is_open())
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
-                          reads_.unbuffered() ? "unbuffered" : "through the file cache");
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier, %lld of them prefetched (%s)", tag,
+                     (long long) read_, (long long) prefetch_read_,
+                     reads_.unbuffered() ? "unbuffered" : "through the file cache");
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))

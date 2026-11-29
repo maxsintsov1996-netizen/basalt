@@ -91,6 +91,7 @@ public:
         else if (a == "--diag-teacher") o.diag_teacher = true;
         else if (a == "--diag-tier-frozen") o.diag_tier_frozen = true;
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
+        else if (a == "--xl-model") basalt::core::diagnostics().xl_model = args.next("--xl-model");
         else if (a == "--exp") {
             const std::string list = args.next("--exp");   // NAME=VALUE[,NAME=VALUE...]
             for (size_t at = 0; at < list.size();) {
