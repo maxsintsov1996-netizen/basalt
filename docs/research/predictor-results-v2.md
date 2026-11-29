@@ -248,3 +248,39 @@ Verdict: eviction wins are real, additive and free (no extra I/O, no
 measurable t/s cost) but small on this stand — worth shipping as
 defaults only with a broader trace base for the weights, per the
 gate-resolution convention.
+
+## E9 — why the effective NVMe rate is 2.8 GB/s on a 13 GB/s disk
+
+Measured on the stand (XPG MARS 980 BLADE, PCIe Gen5):
+
+| pattern | rate |
+|---|---:|
+| fio seq read, bs=1M, qd16, direct | 13.0 GB/s |
+| fio rand read, bs=3172k (expert blob), qd16, direct | 13.6 GB/s |
+| engine startup bulk read (FileExpertSource, "unbuffered") | 4.92 GB/s |
+| engine decode demand+prefetch path (inferred from the E7 A/B) | ~2.8 GB/s |
+
+The disk and the access pattern are not the bottleneck; the engine's
+read pipeline is. Three stacked causes in `FileReads`
+(src/core/file_reads.cpp) / `ExpertTier::read_misses`:
+
+1. **Staging memcpy per piece.** Every 1 MiB piece lands in a staging
+   buffer and is memcpy'd into the RAM slot on the single io thread.
+   At ~8-10 GB/s single-thread memcpy this caps the burst near 5 GB/s
+   (the startup's 4.92). The blobs are 3,174,400 B = 775×4096, so the
+   O_DIRECT contract (4096 alignment of offset/length/buffer) is
+   already satisfied for slots in a 4096-aligned RAM span: reading
+   directly into the slot would remove the copy entirely.
+2. **Batch serialization per MoE layer.** `read_misses` opens with
+   `await_reads()`: the previous layer's batch must fully land before
+   the next submits. GPU compute fills the gaps, so the duty cycle is
+   ~50-60% → the decode-time average of ~2.8 GB/s.
+3. **In-flight limit.** kDepth=16 pieces × 1 MiB = 16 MiB in flight;
+   fio shows the disk wants qd16+ just to reach 13 GB/s, so deeper
+   submission would help once the memcpy is gone.
+
+Implication: the read-path has ~2-5x headroom that is pure engine
+mechanics. Fixes (direct-to-slot reads, batch overlap with a
+victim-safe rule, deeper submission) would both lower demand-miss
+latency and reopen the prefetch question — E7's negative verdict is
+valid for the pipeline as it stands, not for the disk.
