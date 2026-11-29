@@ -316,3 +316,30 @@ batches needs a victim-safe rule (never evict a slot whose read is in
 flight) and is the next candidate. The startup bulk path
 (FileExpertSource, 4.92 GB/s) uses the same staging shape and would
 gain from the same treatment.
+
+## E11 — overlapping read batches: +4.6% t/s (hardware A/B)
+
+`--exp io_overlap=1`: FileReads becomes a queue (up to 4 batches) with a
+single rolling piece stream — consecutive layers' batches stay submitted
+behind each other, so the disk never drains between them. The demand
+side (`ExpertTier::read_misses`) stops awaiting the previous batch
+before submitting; the consuming side still awaits everything before
+the CPU computes the freshly read experts, so correctness is unchanged.
+Victim safety: slots a read is filling are tracked (`in_read_`) and stay
+out of the victim's reach; an expert already on its way in is marked
+`reading` instead of being read twice. Includes the E10 direct-to-slot
+mode (depth 32, no staging).
+
+A/B: ABBA (off/olap/olap/off), 6 unseen prompts, greedy, peer mode.
+
+| mode | t/s | ssd% |
+|------|----:|-----:|
+| off  | 16.65 +- 1.63 | 8.20 |
+| olap | **17.42 +- 1.57 (+4.6%)** | 8.07 |
+
+Per prompt +2.3... +8.0%, all pairs consistent. Against E10's
+direct-slot alone (17.38), overlap adds nothing measurable on the pure
+demand path — the batch-boundary stall was already small there — but it
+removes the only wait left on the submit path, which is what a future
+prefetch stream would have to fight through. Candidate for default with
+E10 after review and a soak.

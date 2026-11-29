@@ -476,6 +476,7 @@ private:
     int64_t read_ = 0;                      ///< experts read into the RAM tier
     int64_t prefetch_read_ = 0;             ///< of them, started by ExpertTier::prefetch
     std::vector<float> pscores_;            ///< [layer * n_expert + e] predicted-use scores (--exp xl_evict=1); empty: off
+    std::vector<uint8_t> in_read_;          ///< [layer * n_expert + e] a read is filling the slot (--exp io_overlap=1); empty: off
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
