@@ -231,12 +231,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (homes_.file > 0 && cover_ > 0) {
         if (!reads_.open(s_.path, s_.fd, err)) return false;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
+        read_slot_.assign(ram_idx_.size(), -1);
+        overlap_reads_ = core::exp_flag("io_overlap") != 0;
+        if (overlap_reads_) basalt::log::info(s_.area.c_str(), "overlapping RAM-tier read batches (--exp io_overlap)");
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
-    if (core::exp_flag("io_overlap")) {   // --exp io_overlap=1: read batches overlap; in-flight slots tracked
-        in_read_.assign((size_t) n_layers_ * n_expert_, 0);
-        basalt::log::info(s_.area.c_str(), "overlapping RAM-tier read batches (--exp io_overlap)");
-    }
     // what the start picked by itself, on the server's auto line; the RAM floor the tier left free
     std::printf("auto flags: resident %.1f GB, pool-workers %d\n",
                 (double) one_each_ram * cover_ / 1e9, pool_->workers());   // the server keeps the words after the name
@@ -818,7 +817,11 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     land(layer);
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (reads_.is_open()) {
+        if (!read_misses(layer, ids, k, lk.reading, err)) return false;
+    } else {
+        std::fill_n(lk.reading, k, false);
+    }
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -849,10 +852,11 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             ++peer_hits_;
         } else {
             lk.dev[i] = nullptr;
-            lk.host[i] = blob_of(layer, e);
+            lk.host[i] = lk.reading[i] ? ram_[(size_t) layer] + (size_t) read_slot_[idx] * s_.layers[(size_t) layer].blob_bytes
+                                       : blob_of(layer, e);
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
-            ++(pinned(layer, e) && !lk.reading[i] ? ram_hits_ : file_hits_);
+            ++(pinned(layer, e) ? ram_hits_ : file_hits_);
             last_miss_[idx] = token_ + 1;
             ++cpu_;
         }
@@ -1611,33 +1615,34 @@ void ExpertTier::grow() {
 }
 
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
-    if (in_read_.empty() && !await_reads(err)) return false;   // --exp io_overlap=1: the batches queue instead
+    if (!overlap_reads_ && !await_reads(err)) return false;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
     blobs_.clear();
-    std::vector<int> busy;   // the overlap gate: a read filling a slot keeps the slot out of the victim's reach
-    if (!in_read_.empty())
-        for (int e = 0; e < n_expert_; ++e)
-            if (in_read_[base + e]) busy.push_back(e);
-    busy.insert(busy.end(), ids, ids + k);
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
         const int e = ids[i];
-        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e))) {
-            for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
-            continue;
-        }
-        if (!in_read_.empty() && in_read_[base + e]) {   // an earlier batch is already filling it
+        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e))) continue;
+        const size_t idx = base + e;
+        if (read_slot_[idx] >= 0) {   // a duplicate in this lookup or an earlier batch
             reading[i] = true;
             continue;
         }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, busy.data(), (int) busy.size());
-        if (v < 0) continue;   // every place holds one of the busy ids: the CPU reads this one from the mapped file
-        ram_idx_[base + e] = ram_idx_[base + v];
-        ram_idx_[base + v] = -1;
-        if (!in_read_.empty()) in_read_[base + e] = 1;   // until await_reads, this slot stays out of the victim's reach
+        int32_t slot;
+        if (!unused_read_slots_.empty() && !unused_read_slots_[(size_t) layer].empty()) {
+            auto& unused = unused_read_slots_[(size_t) layer];
+            slot = unused.back();
+            unused.pop_back();
+        } else {
+            const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+            if (v < 0) continue;   // all ready places are in use; this expert stays in the mapped file
+            slot = ram_idx_[base + v];
+            ram_idx_[base + v] = -1;
+        }
+        read_slot_[idx] = slot;   // neither the victim picker nor a RAM consumer sees this slot until await_reads
+        read_experts_.push_back(idx);
         blobs_.push_back({s_.range.offset + el.offset + (uint64_t) e * el.blob_bytes, el.blob_bytes,
-                          ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
+                          ram_[(size_t) layer] + (size_t) slot * el.blob_bytes});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;
@@ -1647,8 +1652,15 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
 }
 
 bool ExpertTier::await_reads(std::string& err) {
+    if (read_experts_.empty()) return true;
     const bool ok = reads_.wait(err);
-    if (ok && !in_read_.empty()) std::fill(in_read_.begin(), in_read_.end(), 0);
+    if (!ok && unused_read_slots_.empty()) unused_read_slots_.resize((size_t) n_layers_);
+    for (const size_t idx : read_experts_) {
+        if (ok) ram_idx_[idx] = read_slot_[idx];
+        else unused_read_slots_[idx / n_expert_].push_back(read_slot_[idx]);
+        read_slot_[idx] = -1;
+    }
+    read_experts_.clear();
     return ok;
 }
 

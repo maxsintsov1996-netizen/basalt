@@ -201,7 +201,7 @@ public:
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
-    /// The reads the last lookup started have landed.
+    /// Waits for all submitted reads. A successful wait makes their slots resident.
     bool await_reads(std::string& err);
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
     /// Row i of `rows` (n_embd floats each) gets expert i's output. Started here, it runs on the pool's workers while
@@ -456,7 +456,10 @@ private:
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
-    std::vector<uint8_t> in_read_;          ///< [layer * n_expert + e] a read is filling the slot (--exp io_overlap=1); empty: off
+    bool overlap_reads_ = false;            ///< allow a lookup to queue behind an earlier batch
+    std::vector<int32_t> read_slot_;        ///< [layer * n_expert + e] slot reserved for an unpublished read, or -1
+    std::vector<size_t> read_experts_;      ///< indices in read_slot_ to publish together after the reader drains
+    std::vector<std::vector<int32_t>> unused_read_slots_;   ///< [layer] reusable slots left by failed reads
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them

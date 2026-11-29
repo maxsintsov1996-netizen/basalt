@@ -2,6 +2,7 @@
 // stream with an admission threshold exactly as a host model of the rule does, and every resident slot holds the pack's bytes.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
@@ -82,6 +83,64 @@ struct Model {
     }
 };
 
+void check_spill_reads(const std::string& path, int fd, const std::vector<uint8_t>& data, uint64_t blob, bool overlap) {
+    core::diagnostics().exp["io_overlap"] = overlap ? 1 : 0;
+    const uint64_t offset = (uint64_t) (kLayers - 1) * kExperts * blob;
+    core::ExpertTierSpec spec;
+    spec.name = spec.area = "spill test";
+    spec.n_layers = 1;
+    spec.n_expert = kExperts + 1;   // the last expert starts at EOF, for a real short read
+    spec.top_k = 1;
+    spec.n_embd = spec.n_ff = kDim;
+    spec.layers.push_back({kQ4K, kQ4K, offset, blob, 0.f});
+    spec.path = path;
+    spec.fd = fd;
+    spec.range = core::FileRange(path, 0, data.size());
+    spec.diag_tier_vram = 1;
+    spec.diag_tier_ram = 2;
+    core::ExpertTier tier(spec);
+    core::LoadPlan plan;
+    core::Loader loader;
+    std::string err;
+    if (!tier.open({}, nullptr, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+        std::fprintf(stderr, "spill test: %s\n", err.c_str());
+        CHECK(false);
+        return;
+    }
+    auto bytes_right = [&](const uint8_t* p, int e) {
+        return p && std::memcmp(p, data.data() + offset + (uint64_t) e * blob, (size_t) blob) == 0;
+    };
+    core::ExpertTier::Lookup first, repeat, other;
+    const int32_t twice[] = {3, 3}, next[] = {4, 5};
+    CHECK(tier.lookup(0, twice, 2, first, err));
+    CHECK(first.reading[0] && first.reading[1] && first.host[0] == first.host[1]);
+    CHECK(!tier.locate(0, 3).pinned);
+    CHECK(tier.host_blob(0, 3) != first.host[0] && bytes_right(tier.host_blob(0, 3), 3));
+    CHECK(tier.lookup(0, twice, 1, repeat, err));
+    CHECK(repeat.reading[0] == overlap && repeat.host[0] == first.host[0]);
+    if (overlap) {
+        CHECK(tier.lookup(0, next, 2, other, err));   // only the second slot is still available
+        CHECK(other.reading[0] && !other.reading[1]);
+        CHECK(other.host[0] != first.host[0] && bytes_right(other.host[1], 5));
+    }
+    CHECK(tier.await_reads(err));
+    CHECK(tier.locate(0, 3).pinned == first.host[0] && bytes_right(first.host[0], 3));
+    if (overlap) CHECK(tier.locate(0, 4).pinned == other.host[0] && bytes_right(other.host[0], 4));
+
+    const int32_t bad[] = {6, kExperts}, retry[] = {6, 7};
+    CHECK(tier.lookup(0, bad, 2, other, err));
+    CHECK(other.reading[0] && other.reading[1]);
+    CHECK(!tier.await_reads(err));
+    CHECK(!tier.locate(0, 6).pinned && !tier.locate(0, kExperts).pinned);
+    CHECK(tier.lookup(0, retry, 2, other, err));   // both destinations of the failed group can be reused
+    CHECK(other.reading[0] && other.reading[1]);
+    CHECK(tier.await_reads(err));
+    CHECK(tier.lookup(0, retry, 2, other, err));
+    CHECK(!other.reading[0] && !other.reading[1]);
+    for (int i = 0; i < 2; ++i)
+        CHECK(tier.locate(0, retry[i]).pinned == other.host[i] && bytes_right(other.host[i], retry[i]));
+}
+
 }  // namespace
 
 int main() {
@@ -103,6 +162,9 @@ int main() {
     const int fd = platform::open_fd_utf8(path);
     CHECK(fd >= 0);
     if (fd < 0) return 1;
+
+    for (bool overlap : {false, true}) check_spill_reads(path, fd, data, blob, overlap);
+    core::diagnostics().exp.erase("io_overlap");
 
     for (int k : {1, 2, 3}) {
         core::ExpertTierSpec spec;
